@@ -124,7 +124,8 @@ static void ShowUsage(void)
            "               the local -T/-t target\n"
            " -Y            accept any host key, insecure; otherwise it must "
            "be in\n"
-           "               ~/.ssh/known_hosts\n",
+           "               ~/.ssh/known_hosts\n"
+           " -L <opts>     local forward\n",
            LIBWOLFSSH_VERSION_STRING,
            LIBWOLFSSL_VERSION_STRING,
            wolfSshIp, wolfSshPort, defaultFwdFromHost);
@@ -467,6 +468,22 @@ static int wsChannelOpenFailCb(WOLFSSH_CHANNEL* channel, void* ctx)
 }
 
 
+static int ParsePorts(const char* ports)
+{
+    char *token, *copy, *orig;
+
+    orig = copy = strdup(ports);
+
+    while ((token = strsep(&copy, ":")) != NULL) {
+        printf("  token: %s\n", token);
+    }
+
+    free(orig);
+
+    return 0;
+}
+
+
 /*
  * fwdFromHost - address to bind the local listener socket to (default: any)
  * fwdFromHostPort - port number to bind the local listener socket to
@@ -512,6 +529,7 @@ THREAD_RETURN WOLFSSH_THREAD portfwd_worker(void* args)
     int appEof = 0;
     int sessionLost = 0;
     int reverse = 0;
+    const char* fwdOpts = NULL;
     int fwdFromPortSet = 0;
     PortfwdState fwdState;
     int replyTries;
@@ -537,7 +555,7 @@ THREAD_RETURN WOLFSSH_THREAD portfwd_worker(void* args)
     fwdState.appFd = (SOCKET_T)-1;
 
     ClientAcceptAnyHostKey(0);
-    while ((ch = mygetopt(argc, argv, "?rf:h:p:t:u:F:P:R:T:Y")) != -1) {
+    while ((ch = mygetopt(argc, argv, "?rf:h:p:t:u:F:L:P:R:T:Y")) != -1) {
         switch (ch) {
             case 'h':
                 host = myoptarg;
@@ -594,6 +612,11 @@ THREAD_RETURN WOLFSSH_THREAD portfwd_worker(void* args)
                 ClientAcceptAnyHostKey(1);
                 break;
 
+            case 'L':
+                reverse = 0;
+                fwdOpts = myoptarg;
+                break;
+
             case '?':
                 ShowUsage();
                 exit(EXIT_SUCCESS);
@@ -623,10 +646,16 @@ THREAD_RETURN WOLFSSH_THREAD portfwd_worker(void* args)
            " * ssh host: %s:%u\n"
            " * username: %s\n"
            " * forward from: %s:%u\n"
-           " * forward to: %s:%u\n",
+           " * forward to: %s:%u\n"
+           " * options: (%s) %s\n",
            host, port, username,
            fwdFromHost, fwdFromPort,
-           fwdToHost, fwdToPort);
+           fwdToHost, fwdToPort,
+           reverse ? "remote" : "local",
+           fwdOpts ? fwdOpts : "none");
+
+    if (fwdOpts != NULL)
+        ParsePorts(fwdOpts);
 
 #ifdef WOLFSSH_SMALL_STACK
     appBuffer = (byte*)WMALLOC(EXAMPLE_BUFFER_SZ, NULL, 0);
