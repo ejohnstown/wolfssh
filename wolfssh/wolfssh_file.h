@@ -1,6 +1,6 @@
 /* wolfssh_file.h
  *
- * Copyright (C) 2014-2024 wolfSSL Inc.
+ * Copyright (C) 2014-2026 wolfSSL Inc.
  *
  * This file is part of wolfSSH.
  *
@@ -19,6 +19,19 @@
  */
 
 
+/*
+ * The wolfssh_file module is the file I/O API used inside the library by
+ * wolfSSH and wolfSFTP. A single type, WOLFSSH_FILE, hides the platform's
+ * file representation; the functions are implemented by a per-platform
+ * backend file, src/wolfssh_file_<backend>.c. The API is POSIX-shaped and
+ * returns wolfSSH error codes -- callers should not look at errno. A
+ * backend that has no analog for a function returns WS_UNIMPLEMENTED_E.
+ *
+ * This is an internal API. Applications outside the library should use
+ * their platform's native file APIs.
+ */
+
+
 #ifdef WOLFSSL_USER_SETTINGS
     #include <wolfssl/wolfcrypt/settings.h>
 #else
@@ -26,11 +39,55 @@
 #endif
 #include <wolfssl/wolfcrypt/types.h>
 #include <wolfssh/settings.h>
+#include <wolfssh/visibility.h>
 
 #ifndef WOLFSSH_WOLFSSH_FILE_H
 #define WOLFSSH_WOLFSSH_FILE_H
 
-#if 1
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(NO_FILESYSTEM)
+
+    /* User backend. There is no underlying filesystem; every function
+     * in the backend returns WS_UNIMPLEMENTED_E. */
+    typedef struct WOLFSSH_FILE {
+        void* file;
+        void* heap;
+        void* ctx;
+    } WOLFSSH_FILE;
+
+    typedef struct WOLFSSH_DIR {
+        void* dir;
+        void* heap;
+        void* ctx;
+    } WOLFSSH_DIR;
+
+    typedef struct WOLFSSH_FILE_STAT {
+        word32 mode;
+    } WOLFSSH_FILE_STAT;
+
+    typedef struct WOLFSSH_FILE_MODE {
+        word32 mode;
+    } WOLFSSH_FILE_MODE;
+
+    #define WOLFSSH_SEEK_SET 0
+    #define WOLFSSH_SEEK_CUR 1
+    #define WOLFSSH_SEEK_END 2
+
+#elif defined(USE_WINDOWS_API)
+
+    /* Win32 backend. The struct definitions arrive with
+     * src/wolfssh_file_win32.c. */
+    typedef struct WOLFSSH_FILE WOLFSSH_FILE;
+    typedef struct WOLFSSH_DIR WOLFSSH_DIR;
+    typedef struct WOLFSSH_FILE_STAT WOLFSSH_FILE_STAT;
+    typedef struct WOLFSSH_FILE_MODE WOLFSSH_FILE_MODE;
+
+#else
+
+    /* POSIX backend. Wraps stdio streams and dirent directories. */
     #include <stdio.h>
     #include <dirent.h>
     #include <sys/stat.h>
@@ -41,6 +98,8 @@
      * as opaque. */
     typedef struct WOLFSSH_FILE {
         FILE* file;
+        void* heap;
+        void* ctx;
     } WOLFSSH_FILE;
 
     /* Allows wolfSSH to track a directory without caring
@@ -48,6 +107,8 @@
      * as opaque. */
     typedef struct WOLFSSH_DIR {
         DIR* dir;
+        void* heap;
+        void* ctx;
     } WOLFSSH_DIR;
 
     /* How wolfSSH knows file stats. */
@@ -60,66 +121,39 @@
         mode_t mode;
     } WOLFSSH_FILE_MODE;
 
-    /* How wolfSSH knows offsets. */
-    typedef struct WOLFSSH_OFFSET {
-        word32 offset[2];
-    } WOLFSSH_OFFSET;
-
-    /* How wolfSSH knows sizes. */
-    typedef struct WOLFSSH_SIZE {
-        word32 size;
-    } WOLFSSH_SIZE;
-
     #define WOLFSSH_SEEK_SET SEEK_SET
     #define WOLFSSH_SEEK_CUR SEEK_CUR
     #define WOLFSSH_SEEK_END SEEK_END
-#elif defined(WINDOWS)
-    typedef struct WOLFSSH_FILE WOLFSSH_FILE;
-    typedef struct WOLFSSH_FILE_STAT WOLFSSH_FILE_STAT;
-    typedef struct WOLFSSH_FILE_MODE WOLFSSH_FILE_MODE;
-    typedef struct WOLFSSH_DIR WOLFSSH_DIR;
-    typedef struct WOLFSSH_OFFSET WOLFSSH_OFFSET;
-    typedef struct WOLFSSH_SIZE WOLFSSH_SIZE;
-#else
-    typedef struct WOLFSSH_FILE WOLFSSH_FILE;
-    typedef struct WOLFSSH_FILE_STAT WOLFSSH_FILE_STAT;
-    typedef struct WOLFSSH_FILE_MODE WOLFSSH_FILE_MODE;
-    typedef struct WOLFSSH_DIR WOLFSSH_DIR;
-    typedef struct WOLFSSH_OFFSET WOLFSSH_OFFSET;
-    typedef struct WOLFSSH_SIZE WOLFSSH_SIZE;
+
 #endif
 
+/* How wolfSSH knows offsets. Platform independent. */
+typedef struct WOLFSSH_OFFSET {
+    word32 offset[2]; /* low word, high word */
+} WOLFSSH_OFFSET;
 
-/*
-1. NO_FILESYSTEM
-2. WOLFSSH_NUCLEUS
-3. FREESCALE_MQX
-4. WOLFSSH_FATFS
-5. WOLFSSH_ZEPHYR
-*/
-
-/*
- * SSH_FXP_OPEN - opens a file by path and returns a file handle
- * SSH_FXP_CLOSE - closes file handle
- * SSH_FXP_READ - reads from file handle
- * SSH_FXP_WRITE - writes to file handle
- * SSH_FXP_REMOVE - removes file by path
- * SSH_FXP_RENAME - renames file by path
- * SSH_FXP_MKDIR - creates directory by path
- * SSH_FXP_RMDIR - removes directory by path
- * SSH_FXP_OPENDIR - opens a directory by path and returns a handle
- * SSH_FXP_READDIR - responds with the next name in the directory, by handle
- * SSH_FXP_STAT - read file attributes by filename, following symbolic links
- * SSH_FXP_LSTAT - read file attributes by path, no following symbolic links
- * SSH_FXP_FSTAT - read file attributes by handle
- * SSH_FXP_SETSTAT - set file attributes by path
- * SSH_FXP_SETFSTAT - set file attributes by handle
-*/
+/* How wolfSSH knows sizes. Platform independent. */
+typedef struct WOLFSSH_SIZE {
+    word32 size;
+} WOLFSSH_SIZE;
 
 
-/* WOLFSSH_FILE APIs */
+/* Lifecycle.
+ *
+ * A WOLFSSH_FILE may be allocated on the heap with wolfSSH_FILE_new or
+ * declared on the stack. Either way, wolfSSH_FILE_init must be called
+ * before wolfSSH_FILE_open; wolfSSH_FILE_new calls it internally. The
+ * ctx pointer is for backends with a filesystem context separate from
+ * the file handle. wolfSSH_FILE_close must be called before
+ * wolfSSH_FILE_delete. A closed WOLFSSH_FILE is reusable with another
+ * wolfSSH_FILE_open. */
+WOLFSSH_API WOLFSSH_FILE* wolfSSH_FILE_new(void* heap);
+WOLFSSH_API void wolfSSH_FILE_delete(WOLFSSH_FILE* f);
+WOLFSSH_API int wolfSSH_FILE_init(WOLFSSH_FILE* f, void* ctx);
+
+/* File I/O. */
 WOLFSSH_API int wolfSSH_FILE_open(WOLFSSH_FILE* f,
-        const char* path, const char* mode, void* heap);
+        const char* path, const char* mode);
 WOLFSSH_API int wolfSSH_FILE_close(WOLFSSH_FILE* f);
 WOLFSSH_API int wolfSSH_FILE_read(WOLFSSH_FILE* f,
         void* ptr, WOLFSSH_SIZE size, WOLFSSH_SIZE nitems,
@@ -133,31 +167,64 @@ WOLFSSH_API int wolfSSH_FILE_tell(WOLFSSH_FILE* f,
         WOLFSSH_OFFSET* offset);
 WOLFSSH_API int wolfSSH_FILE_rewind(WOLFSSH_FILE* f);
 WOLFSSH_API int wolfSSH_FILE_flush(WOLFSSH_FILE* f);
-WOLFSSH_API int wolfSSH_FILE_fstat(WOLFSSH_FILE* f,
-        WOLFSSH_FILE_STAT* stat);
-WOLFSSH_API int wolfSSH_FILE_fchmod(WOLFSSH_FILE* f,
-        WOLFSSH_FILE_MODE mode);
+WOLFSSH_API int wolfSSH_FILE_fgets(WOLFSSH_FILE* f,
+        char* s, word32 sSz);
+WOLFSSH_API int wolfSSH_FILE_fputs(WOLFSSH_FILE* f,
+        const char* s);
 
-/* File path APIs */
+/* Directories. wolfSSH_FILE_readdir copies the next entry's name into
+ * name and returns WS_SUCCESS, or returns WS_EOF when the directory is
+ * exhausted. */
+WOLFSSH_API int wolfSSH_FILE_opendir(WOLFSSH_DIR* d,
+        const char* path, void* heap);
+WOLFSSH_API int wolfSSH_FILE_readdir(WOLFSSH_DIR* d,
+        char* name, word32 nameSz);
+WOLFSSH_API int wolfSSH_FILE_closedir(WOLFSSH_DIR* d);
+WOLFSSH_API int wolfSSH_FILE_mkdir(const char* path,
+        WOLFSSH_FILE_MODE mode);
+WOLFSSH_API int wolfSSH_FILE_rmdir(const char* path);
+WOLFSSH_API int wolfSSH_FILE_chdir(const char* path);
+WOLFSSH_API int wolfSSH_FILE_getcwd(char* buf, word32 bufSz);
+
+/* File operations. */
+WOLFSSH_API int wolfSSH_FILE_remove(const char* path);
+WOLFSSH_API int wolfSSH_FILE_rename(const char* oldPath,
+        const char* newPath);
+WOLFSSH_API int wolfSSH_FILE_truncate(const char* path,
+        WOLFSSH_OFFSET length);
+WOLFSSH_API int wolfSSH_FILE_ftruncate(WOLFSSH_FILE* f,
+        WOLFSSH_OFFSET length);
+
+/* Metadata and attributes. Time values are seconds since
+ * 1970-01-01 UTC; backends convert to and from their native format.
+ * wolfSSH_FILE_stat follows symlinks, wolfSSH_FILE_lstat does not. */
 WOLFSSH_API int wolfSSH_FILE_stat(const char* path,
-        WOLFSSH_FILE_STAT* stat);
+        WOLFSSH_FILE_STAT* st);
 WOLFSSH_API int wolfSSH_FILE_lstat(const char* path,
-        WOLFSSH_FILE_STAT* stat);
+        WOLFSSH_FILE_STAT* st);
+WOLFSSH_API int wolfSSH_FILE_fstat(WOLFSSH_FILE* f,
+        WOLFSSH_FILE_STAT* st);
 WOLFSSH_API int wolfSSH_FILE_chmod(const char* path,
         WOLFSSH_FILE_MODE mode);
-WOLFSSH_API int wolfSSH_FILE_remove(const char* path);
-WOLFSSH_API int wolfSSH_FILE_rename(const char* oldname,
-        const char* newname);
-
-/* WOLFSSH_DIR APIs */
-WOLFSSH_API int wolfSSH_DIR_open(const char* path,
-        WOLFSSH_DIR* d, void* heap);
-WOLFSSH_API int wolfSSH_DIR_close(WOLFSSH_DIR* d);
-WOLFSSH_API int wolfSSH_DIR_read(WOLFSSH_DIR* d);
-
-/* Directory path APIs */
-WOLFSSH_API int wolfSSH_DIR_rmdir(const char* path);
-WOLFSSH_API int wolfSSH_DIR_mkdir(const char* path,
+WOLFSSH_API int wolfSSH_FILE_fchmod(WOLFSSH_FILE* f,
         WOLFSSH_FILE_MODE mode);
+WOLFSSH_API int wolfSSH_FILE_chown(const char* path,
+        word32 uid, word32 gid);
+WOLFSSH_API int wolfSSH_FILE_settime(const char* path,
+        word32 atime, word32 mtime);
+WOLFSSH_API int wolfSSH_FILE_fsettime(WOLFSSH_FILE* f,
+        word32 atime, word32 mtime);
+
+/* Links and paths. */
+WOLFSSH_API int wolfSSH_FILE_readlink(const char* path,
+        char* buf, word32 bufSz);
+WOLFSSH_API int wolfSSH_FILE_symlink(const char* target,
+        const char* linkPath);
+WOLFSSH_API int wolfSSH_FILE_realpath(const char* path,
+        char* buf, word32 bufSz);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* WOLFSSH_WOLFSSH_FILE_H */

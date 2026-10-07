@@ -2,13 +2,16 @@
 # included from Top Level Makefile.am
 # All paths should be given relative to the root
 
+# The stub file backend, wolfssh_file_user.c, is built unconditionally
+# until configure grows --with-fs=[posix|fatfs|user] to select a backend.
 lib_LTLIBRARIES += src/libwolfssh.la
 src_libwolfssh_la_SOURCES = src/ssh.c \
                             src/internal.c \
                             src/log.c \
                             src/io.c \
                             src/port.c \
-                            src/wolfssh_file.c
+                            src/wolfssh_file.c \
+                            src/wolfssh_file_user.c
 src_libwolfssh_la_CPPFLAGS = -DBUILDING_WOLFSSH ${AM_CPPFLAGS}
 src_libwolfssh_la_LDFLAGS = -no-undefined -version-info ${WOLFSSH_LIBRARY_VERSION}
 

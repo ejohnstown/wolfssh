@@ -1,6 +1,6 @@
 /* wolfssh_file.c
  *
- * Copyright (C) 2014-2024 wolfSSL Inc.
+ * Copyright (C) 2014-2026 wolfSSL Inc.
  *
  * This file is part of wolfSSH.
  *
@@ -19,113 +19,57 @@
  */
 
 
-#include <wolfssl/options.h>
-#include <wolfssl/wolfcrypt/types.h>
+/*
+ * The platform independent piece of the wolfssh_file module: the
+ * allocator, deallocator, and initializer for WOLFSSH_FILE. The file
+ * functions themselves live in the per-platform backend file,
+ * wolfssh_file_<backend>.c.
+ */
+
+
+#ifdef HAVE_CONFIG_H
+    #include <config.h>
+#endif
+
 #include <wolfssh/wolfssh_file.h>
 #include <wolfssh/port.h>
 #include <wolfssh/error.h>
+#include <wolfssh/internal.h>
 
-int wolfSSH_FILE_open(WOLFSSH_FILE* f, const char* path, const char* mode,
-        void* heap)
-{
-    WOLFSSH_UNUSED(heap);
-    f->file = fopen(path, mode);
-    if (!f->file) {
-        return WS_BAD_FILE_E;
-    }
-    return WS_SUCCESS;
-}
 
-int wolfSSH_FILE_close(WOLFSSH_FILE* f)
+WOLFSSH_FILE* wolfSSH_FILE_new(void* heap)
 {
-    if (f && f->file) {
-        fclose(f->file);
-        f->file = NULL;
+    WOLFSSH_FILE* f;
+
+    f = (WOLFSSH_FILE*)WMALLOC(sizeof(WOLFSSH_FILE), heap, DYNTYPE_FILE);
+    if (f != NULL) {
+        wolfSSH_FILE_init(f, NULL);
+        f->heap = heap;
     }
 
-    return WS_SUCCESS;
+    return f;
 }
 
-int wolfSSH_FILE_read(WOLFSSH_FILE* f,
-        void* ptr, WOLFSSH_SIZE size, WOLFSSH_SIZE nitems,
-        WOLFSSH_SIZE* out)
+
+void wolfSSH_FILE_delete(WOLFSSH_FILE* f)
 {
-    size_t read;
+    if (f != NULL) {
+        void* heap = f->heap;
 
-    read = fread(ptr, size.size, nitems.size, f->file);
-    out->size = (word32)read;
-
-    return WS_SUCCESS;
+        WFREE(f, heap, DYNTYPE_FILE);
+        WOLFSSH_UNUSED(heap);
+    }
 }
 
-int wolfSSH_FILE_write(WOLFSSH_FILE* f,
-        const void* ptr, WOLFSSH_SIZE size, WOLFSSH_SIZE nitems,
-        WOLFSSH_SIZE* out)
-{
-    size_t sent;
 
-    sent = fwrite(ptr, size.size, nitems.size, f->file);
-    out->size = (word32)sent;
-
-    return WS_SUCCESS;
-}
-
-int wolfSSH_FILE_seek(WOLFSSH_FILE* f, WOLFSSH_OFFSET offset, int whence)
+int wolfSSH_FILE_init(WOLFSSH_FILE* f, void* ctx)
 {
     int ret = WS_BAD_ARGUMENT;
 
-    if (f && f->file) {
-        off_t o;
-
-        o = offset.offset[0] | (off_t)offset.offset[1] << 32;
-        ret = fseeko(f->file, o, whence);
-        if (ret >= 0) {
-            ret = WS_SUCCESS;
-        }
-    }
-
-    return ret;
-}
-
-int wolfSSH_FILE_tell(WOLFSSH_FILE* f, WOLFSSH_OFFSET* offset)
-{
-    int ret = WS_BAD_ARGUMENT;
-
-    if (f && f->file && offset) {
-        off_t o;
-
-        o = ftello(f->file);
-        if (o >= 0) {
-            offset->offset[0] = (word32)o;
-            offset->offset[1] = (word32)(o >> 32);
-            ret = WS_SUCCESS;
-        }
-    }
-
-    return ret;
-}
-
-int wolfSSH_FILE_rewind(WOLFSSH_FILE* f)
-{
-    int ret = WS_BAD_ARGUMENT;
-
-    if (f && f->file) {
-        rewind(f->file);
+    if (f != NULL) {
+        WMEMSET(f, 0, sizeof(WOLFSSH_FILE));
+        f->ctx = ctx;
         ret = WS_SUCCESS;
-    }
-
-    return ret;
-}
-
-int wolfSSH_FILE_flush(WOLFSSH_FILE* f)
-{
-    int ret = WS_BAD_ARGUMENT;
-
-    if (f && f->file) {
-        ret = fflush(f->file);
-        if (ret >= 0) {
-            ret = WS_SUCCESS;
-        }
     }
 
     return ret;

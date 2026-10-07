@@ -48,6 +48,7 @@
 #include <wolfssh/internal.h>
 #include <wolfssh/log.h>
 #include <wolfssl/wolfcrypt/asn_public.h>
+#include <wolfssh/wolfssh_file.h>
 #ifdef WOLFSSH_SCP
     #include <wolfssh/wolfscp.h>
 #endif
@@ -11855,6 +11856,127 @@ static void test_wolfSSH_KeyboardInteractive_emptyPrompt(void) { ; }
 #endif /* !NO_WOLFSSH_SERVER && WOLFSSH_TEST_INTERNAL */
 #endif /* WOLFSSH_KEYBOARD_INTERACTIVE */
 
+
+/* Exercises every function in the wolfssh_file module. This test is
+ * expected to fail while the build's file backend is still the stub
+ * backend, wolfssh_file_user.c. */
+#if !defined(NO_FILESYSTEM) && !defined(USE_WINDOWS_API)
+
+static void test_wolfSSH_FILE(void)
+{
+    WOLFSSH_FILE* f;
+    WOLFSSH_FILE stackFile;
+    WOLFSSH_DIR dir;
+    WOLFSSH_FILE_STAT st;
+    WOLFSSH_FILE_MODE mode;
+    WOLFSSH_OFFSET offset;
+    WOLFSSH_SIZE size, nitems, count;
+    const char fileName[] = "api-file-test.txt";
+    const char newName[] = "api-file-test-renamed.txt";
+    const char dirName[] = "api-file-test-dir";
+    const char linkName[] = "api-file-test-link";
+    const char line[] = "first line\n";
+    char buf[256];
+
+    /* Heap lifecycle and file I/O. */
+    AssertNotNull(f = wolfSSH_FILE_new(NULL));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_open(f, fileName, "w+"));
+
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_fputs(f, line));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_flush(f));
+
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_tell(f, &offset));
+    AssertIntEQ(WSTRLEN(line), offset.offset[0]);
+    AssertIntEQ(0, offset.offset[1]);
+
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_rewind(f));
+    WMEMSET(buf, 0, sizeof(buf));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_fgets(f, buf, sizeof(buf)));
+    AssertStrEQ(line, buf);
+
+    offset.offset[0] = 0;
+    offset.offset[1] = 0;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_seek(f, offset, WOLFSSH_SEEK_SET));
+    size.size = 1;
+    nitems.size = 5;
+    count.size = 0;
+    WMEMSET(buf, 0, sizeof(buf));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_read(f, buf, size, nitems, &count));
+    AssertIntEQ(5, count.size);
+    AssertStrEQ("first", buf);
+
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_seek(f, offset, WOLFSSH_SEEK_END));
+    nitems.size = WSTRLEN(line);
+    count.size = 0;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_write(f, line, size, nitems, &count));
+    AssertIntEQ(WSTRLEN(line), count.size);
+
+    /* Metadata by handle. */
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_fstat(f, &st));
+    mode.mode = 0644;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_fchmod(f, mode));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_fsettime(f, 1500000000, 1500000001));
+    offset.offset[0] = 5;
+    offset.offset[1] = 0;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_ftruncate(f, offset));
+
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_close(f));
+    wolfSSH_FILE_delete(f);
+
+    /* Stack lifecycle. */
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_init(&stackFile, NULL));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_open(&stackFile, fileName, "r"));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_close(&stackFile));
+
+    /* Metadata by path. */
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_stat(fileName, &st));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_lstat(fileName, &st));
+    mode.mode = 0600;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_chmod(fileName, mode));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_chown(fileName,
+                (word32)st.stat.st_uid, (word32)st.stat.st_gid));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_settime(fileName,
+                1500000000, 1500000001));
+
+    /* Links and paths. */
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_symlink(fileName, linkName));
+    WMEMSET(buf, 0, sizeof(buf));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_readlink(linkName, buf, sizeof(buf)));
+    AssertStrEQ(fileName, buf);
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_lstat(linkName, &st));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_remove(linkName));
+    WMEMSET(buf, 0, sizeof(buf));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_realpath(fileName, buf, sizeof(buf)));
+    AssertIntGT(WSTRLEN(buf), 0);
+
+    /* File operations by path. */
+    offset.offset[0] = 3;
+    offset.offset[1] = 0;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_truncate(fileName, offset));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_rename(fileName, newName));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_remove(newName));
+
+    /* Directories. */
+    mode.mode = 0755;
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_mkdir(dirName, mode));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_opendir(&dir, dirName, NULL));
+    WMEMSET(buf, 0, sizeof(buf));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_readdir(&dir, buf, sizeof(buf)));
+    AssertIntGT(WSTRLEN(buf), 0);
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_closedir(&dir));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_rmdir(dirName));
+
+    /* Working directory. */
+    WMEMSET(buf, 0, sizeof(buf));
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_getcwd(buf, sizeof(buf)));
+    AssertIntGT(WSTRLEN(buf), 0);
+    AssertIntEQ(WS_SUCCESS, wolfSSH_FILE_chdir(buf));
+}
+
+#else /* !NO_FILESYSTEM && !USE_WINDOWS_API */
+static void test_wolfSSH_FILE(void) { ; }
+#endif /* !NO_FILESYSTEM && !USE_WINDOWS_API */
+
 #endif /* WOLFSSH_TEST_BLOCK */
 
 
@@ -12037,6 +12159,10 @@ int wolfSSH_ApiTest(int argc, char** argv)
     /* Either SCP or SFTP */
     test_wolfSSH_RealPath();
     test_echoserver_StartupFailCleanup();
+
+    /* wolfssh_file module */
+    test_wolfSSH_FILE();
+
     AssertIntEQ(wolfSSH_Cleanup(), WS_SUCCESS);
 
     return 0;
