@@ -565,7 +565,9 @@ typedef enum WS_ReqCbResult {
  * the types RFC 4254 never answers.
  *
  * A client refuses shell, exec, subsystem and pty-req before this callback
- * sees them; those ask a server to set up a session.
+ * sees them; those ask a server to set up a session. A request of a type the
+ * library knows with data past its last field never gets here either: the
+ * session is disconnected.
  *
  * ACCEPT and REJECT settle the request, and the shell, exec and subsystem
  * callbacks are not consulted. The library still parses and records what
@@ -684,7 +686,8 @@ WOLFSSH_API void *wolfSSH_GetGlobalReqCtx(WOLFSSH* ssh);
  * to read. Were a policy asked about either, a grant would have to be
  * refused once the policy had already bound a listener. And a client
  * answers tcpip-forward and cancel-tcpip-forward with a failure, in any
- * build, whatever a policy would make of them.
+ * build, whatever a policy would make of them. In a build with forwarding,
+ * either one with data past its port disconnects a server's session first.
  *
  * Shares the global request context.
  *

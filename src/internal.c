@@ -7843,6 +7843,29 @@ static int CheckMsgEnd(WOLFSSH* ssh, word32 len, word32 idx)
 }
 
 
+/* CheckMsgEnd() for a message whose remaining fields are still to be parsed.
+ * In fields, 's' is a string, 'u' a uint32, and 'b' a boolean. A field that
+ * does not fit is left for the caller's own parse to report. */
+static int CheckMsgEndFields(WOLFSSH* ssh, const char* fields,
+        const byte* buf, word32 len, word32 idx)
+{
+    word32 u;
+    byte b;
+    int ret = WS_SUCCESS;
+
+    for (; ret == WS_SUCCESS && *fields != '\0'; fields++) {
+        if (*fields == 's')
+            ret = GetSkip(buf, len, &idx);
+        else if (*fields == 'u')
+            ret = GetUint32(&u, buf, len, &idx);
+        else
+            ret = GetBoolean(&b, buf, len, &idx);
+    }
+
+    return (ret == WS_SUCCESS) ? CheckMsgEnd(ssh, len, idx) : WS_SUCCESS;
+}
+
+
 static int DoKexDhInit(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 {
     /* First get the length of the MP_INT, and then add in the hash of the
@@ -13559,6 +13582,7 @@ static int DoGlobalRequest(WOLFSSH* ssh,
     const byte* wireName;
     word32 wireNameSz;
     int globReqId = ID_UNKNOWN;
+    int isFwd = 0;
     byte wantReply = 0;
 
     WLOG(WS_LOG_DEBUG, "Entering DoGlobalRequest()");
@@ -13588,8 +13612,18 @@ static int DoGlobalRequest(WOLFSSH* ssh,
     if (ret == WS_SUCCESS) {
         WLOG(WS_LOG_DEBUG, "DGR: request name = %s", name);
         globReqId = NameToId(name, nameSz);
+        isFwd = GlobalRequestIs(wireName, wireNameSz, "tcpip-forward")
+            || GlobalRequestIs(wireName, wireNameSz, "cancel-tcpip-forward");
         ret = GetBoolean(&wantReply, buf, len, &begin);
     }
+
+#ifdef WOLFSSH_FWD
+    /* Ahead of the callbacks. A client refuses these unparsed, below. */
+    if (ret == WS_SUCCESS && isFwd
+            && ssh->ctx->side == WOLFSSH_ENDPOINT_SERVER) {
+        ret = CheckMsgEndFields(ssh, "su", buf, len, begin);
+    }
+#endif
 
     if (ret == WS_SUCCESS) {
         /* RFC 4254 section 7.1: a remote forward is the client's to ask for,
@@ -13599,10 +13633,7 @@ static int DoGlobalRequest(WOLFSSH* ssh,
          * forward state is touched. Matched on the name as it arrived rather
          * than on an ID: the name table carries these two only in a
          * WOLFSSH_FWD build, while a client answers them in any build. */
-        if ((GlobalRequestIs(wireName, wireNameSz, "tcpip-forward")
-                    || GlobalRequestIs(wireName, wireNameSz,
-                        "cancel-tcpip-forward"))
-                && ssh->ctx->side == WOLFSSH_ENDPOINT_CLIENT) {
+        if (isFwd && ssh->ctx->side == WOLFSSH_ENDPOINT_CLIENT) {
             WLOG(WS_LOG_WARN, "DGR: rejecting %s received by a client", name);
             if (wantReply) {
                 ret = SendRequestSuccess(ssh, 0);
@@ -13715,6 +13746,7 @@ static int DoChannelOpen(WOLFSSH* ssh,
 #endif /* WOLFSSH_FWD */
     WOLFSSH_CHANNEL* newChannel = NULL;
     byte channelAppended = 0;
+    byte disconnected = 0;
     int ret = WS_SUCCESS;
     word32 fail_reason = OPEN_OK;
 
@@ -13817,9 +13849,7 @@ static int DoChannelOpen(WOLFSSH* ssh,
                     ret = WS_ERROR;
                     fail_reason = OPEN_ADMINISTRATIVELY_PROHIBITED;
                 }
-                else if (ssh->agent != NULL)
-                    ssh->agent->channel = peerChannelId;
-                else
+                else if (ssh->agent == NULL)
                     ret = WS_AGENT_NULL_E;
                 break;
         #endif
@@ -13829,8 +13859,20 @@ static int DoChannelOpen(WOLFSSH* ssh,
         }
     }
 
+    /* An open refused above gets its OPEN_FAILURE whatever follows. */
+    if (ret == WS_SUCCESS) {
+        ret = CheckMsgEnd(ssh, len, begin);
+        if (ret != WS_SUCCESS)
+            disconnected = 1;
+    }
+
     if (ret == WS_SUCCESS) {
         *idx = begin;
+
+    #ifdef WOLFSSH_AGENT
+        if (typeId == ID_CHANTYPE_AUTH_AGENT)
+            ssh->agent->channel = peerChannelId;
+    #endif
 
         newChannel = ChannelNew(ssh, typeId,
                                 ssh->ctx->windowSz, ssh->ctx->maxPacketSz);
@@ -13961,7 +14003,7 @@ static int DoChannelOpen(WOLFSSH* ssh,
     if (ret == WS_SUCCESS) {
         ret = SendChannelOpenConf(ssh, newChannel);
     }
-    else {
+    else if (!disconnected) {
         const char *description = NULL;
 
         if (newChannel != NULL && !channelAppended) {
@@ -14023,6 +14065,9 @@ static int DoChannelOpenConf(WOLFSSH* ssh,
 
     if (ret == WS_SUCCESS)
         ret = GetUint32(&peerMaxPacketSz, buf, len, &begin);
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         *idx = begin;
@@ -14103,6 +14148,9 @@ static int DoChannelOpenFail(WOLFSSH* ssh,
     if (ret == WS_SUCCESS)
         ret = GetSize(&langSz, buf, len, &begin);
 
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin + langSz);
+
     if (ret == WS_SUCCESS) {
         *idx = begin + langSz;
 
@@ -14179,6 +14227,9 @@ static int DoChannelEof(WOLFSSH* ssh,
     WLOG(WS_LOG_DEBUG, "Entering DoChannelEof()");
 
     ret = GetUint32(&channelId, buf, len, &begin);
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         *idx = begin;
@@ -14273,6 +14324,9 @@ static int DoChannelClose(WOLFSSH* ssh,
     WLOG(WS_LOG_DEBUG, "Entering DoChannelClose()");
 
     ret = GetUint32(&channelId, buf, len, &begin);
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         *idx = begin;
@@ -14634,6 +14688,43 @@ static int ChannelRequestIs(const byte* type, word32 typeSz, const char* name)
 }
 
 
+/* The type-specific fields of a channel request, in the form
+ * CheckMsgEndFields() takes. NULL for a type DoChannelRequest() has no
+ * handling for, whose layout is not known. Keep in step with it, guards
+ * included. */
+static const char* ChannelRequestFields(const byte* type, word32 typeSz)
+{
+    static const struct {
+        const char* name;
+        const char* fields;
+    } known[] = {
+        { "env", "ss" },
+        { "shell", "" },
+        { "exec", "s" },
+        { "subsystem", "s" },
+    #ifdef WOLFSSH_TERM
+        { "pty-req", "suuuus" },
+    #endif
+    #if defined(WOLFSSH_SHELL) && defined(WOLFSSH_TERM)
+        { "window-change", "uuuu" },
+    #endif
+        { "exit-status", "u" },
+        { "exit-signal", "sbss" },
+    #ifdef WOLFSSH_AGENT
+        { "auth-agent-req@openssh.com", "" },
+    #endif
+    };
+    word32 i;
+
+    for (i = 0; i < (word32)(sizeof(known) / sizeof(known[0])); i++) {
+        if (ChannelRequestIs(type, typeSz, known[i].name))
+            return known[i].fields;
+    }
+
+    return NULL;
+}
+
+
 #ifdef WOLFSSH_TERM
 /* Store the terminal size a pty-req or window-change carried. All four
  * are taken as sent, zero included, as others do; a zero is how a peer
@@ -14789,10 +14880,19 @@ static int DoChannelRequest(WOLFSSH* ssh,
                     "rejecting.");
             rej = 1;
         }
+        else {
+            const char* fields = ChannelRequestFields(type, typeSz);
+
+            if (fields != NULL)
+                ret = CheckMsgEndFields(ssh, fields, buf, len, begin);
+            if (ret != WS_SUCCESS)
+                wantReply = 0; /* nothing follows the disconnect */
+        }
+
         /* The generic callback sees every request first, with the
          * type-specific part to parse itself. A refusal skips the handling
          * below; a grant runs it with the decision already made. */
-        else if (ssh->ctx->channelReqAnyCb != NULL) {
+        if (ret == WS_SUCCESS && !rej && ssh->ctx->channelReqAnyCb != NULL) {
             int decision = ssh->ctx->channelReqAnyCb(channel, type, typeSz,
                     buf + begin, len - begin, wantReply,
                     ssh->channelReqCtx);
@@ -15048,6 +15148,9 @@ static int DoChannelSuccess(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
     begin = *idx;
     ret = GetUint32(&channelId, buf, len, &begin);
 
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
+
     if (ret == WS_SUCCESS) {
         *idx = begin;
         channel = ChannelFindOpen(ssh, channelId);
@@ -15083,6 +15186,9 @@ static int DoChannelFailure(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
     begin = *idx;
     ret = GetUint32(&channelId, buf, len, &begin);
 
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
+
     if (ret == WS_SUCCESS) {
         *idx = begin;
         channel = ChannelFindOpen(ssh, channelId);
@@ -15113,6 +15219,9 @@ static int DoChannelWindowAdjust(WOLFSSH* ssh,
     ret = GetUint32(&channelId, buf, len, &begin);
     if (ret == WS_SUCCESS)
         ret = GetUint32(&bytesToAdd, buf, len, &begin);
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         *idx = begin;
@@ -15158,6 +15267,9 @@ static int DoChannelData(WOLFSSH* ssh,
     if (ret == WS_SUCCESS)
         ret = GetSize(&dataSz, buf, len, &begin);
     /* GetSize() already enforced dataSz <= len - begin. */
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin + dataSz);
 
     if (ret == WS_SUCCESS) {
         *idx = begin + dataSz;
@@ -15245,6 +15357,9 @@ static int DoChannelExtendedData(WOLFSSH* ssh,
         ret = GetUint32(&dataTypeCode, buf, len, &begin);
     if (ret == WS_SUCCESS)
         ret = GetSize(&dataSz, buf, len, &begin);
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin + dataSz);
 
     if (ret == WS_SUCCESS) {
         channel = ChannelFindOpen(ssh, channelId);

@@ -4948,6 +4948,342 @@ static int RejectRemoteSetupFwdCb(WS_FwdCbAction action, void* ctx,
 
 #endif /* NO_WOLFSSH_SERVER */
 
+/* Counts every callback a channel message can reach, for the trailing data
+ * tests. */
+static int trailingCbCount;
+
+static int TrailingChannelCb(WOLFSSH_CHANNEL* channel, void* ctx)
+{
+    (void)channel;
+    (void)ctx;
+    trailingCbCount++;
+    return WS_SUCCESS;
+}
+
+static int TrailingChannelReqAnyCb(WOLFSSH_CHANNEL* channel, const byte* type,
+        word32 typeSz, const byte* data, word32 dataSz, int wantReply,
+        void* ctx)
+{
+    (void)channel;
+    (void)type;
+    (void)typeSz;
+    (void)data;
+    (void)dataSz;
+    (void)wantReply;
+    (void)ctx;
+    trailingCbCount++;
+    return WOLFSSH_REQ_UNHANDLED;
+}
+
+static int TrailingGlobalReqAnyCb(WOLFSSH* ssh, const byte* name,
+        word32 nameSz, const byte* data, word32 dataSz, int wantReply,
+        void* ctx)
+{
+    (void)ssh;
+    (void)name;
+    (void)nameSz;
+    (void)data;
+    (void)dataSz;
+    (void)wantReply;
+    (void)ctx;
+    trailingCbCount++;
+    return WOLFSSH_REQ_UNHANDLED;
+}
+
+#ifdef WOLFSSH_FWD
+static int TrailingFwdCb(WS_FwdCbAction action, void* ctx,
+        const char* address, word32 port)
+{
+    (void)action;
+    (void)ctx;
+    (void)address;
+    (void)port;
+    trailingCbCount++;
+    return WS_SUCCESS;
+}
+#endif
+
+#ifdef WOLFSSH_TERM
+static int TrailingResizeCb(WOLFSSH* ssh, word32 columns, word32 rows,
+        word32 widthPixels, word32 heightPixels, void* ctx)
+{
+    (void)ssh;
+    (void)columns;
+    (void)rows;
+    (void)widthPixels;
+    (void)heightPixels;
+    (void)ctx;
+    trailingCbCount++;
+    return WS_SUCCESS;
+}
+#endif
+
+/* Peer's id for the channel InitTrailingHarness() seeds. Ours is 0. */
+#define TRAILING_PEER_CHANNEL 7
+
+/* A session past userauth with every callback counted. Seeds one channel,
+ * unless an open is to be received. */
+static WOLFSSH_CHANNEL* InitTrailingHarness(ChannelOpenHarness* harness,
+        byte side, byte msgId)
+{
+    WOLFSSH_CHANNEL* channel = NULL;
+
+#ifndef NO_WOLFSSH_CLIENT
+    if (side == WOLFSSH_ENDPOINT_CLIENT)
+        InitChannelOpenHarnessClient(harness, NULL, 0);
+#endif
+#ifndef NO_WOLFSSH_SERVER
+    if (side == WOLFSSH_ENDPOINT_SERVER)
+        InitChannelOpenHarness(harness, NULL, 0);
+#endif
+
+    AssertIntEQ(wolfSSH_CTX_SetChannelOpenCb(harness->ctx,
+                TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelOpenRespCb(harness->ctx,
+                TrailingChannelCb, TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelReqShellCb(harness->ctx,
+                TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelReqExecCb(harness->ctx,
+                TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelReqSubsysCb(harness->ctx,
+                TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelReqAnyCb(harness->ctx,
+                TrailingChannelReqAnyCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelEofCb(harness->ctx,
+                TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetChannelCloseCb(harness->ctx,
+                TrailingChannelCb), WS_SUCCESS);
+    AssertIntEQ(wolfSSH_CTX_SetGlobalReqAnyCb(harness->ctx,
+                TrailingGlobalReqAnyCb), WS_SUCCESS);
+#ifdef WOLFSSH_FWD
+    AssertIntEQ(wolfSSH_CTX_SetFwdCb(harness->ctx, TrailingFwdCb, NULL),
+            WS_SUCCESS);
+#endif
+#ifdef WOLFSSH_TERM
+    wolfSSH_SetTerminalResizeCb(harness->ssh, TrailingResizeCb);
+#endif
+
+    if (msgId != MSGID_CHANNEL_OPEN) {
+        channel = SeedUnconfirmedChannel(harness);
+        if (msgId != MSGID_CHANNEL_OPEN_CONF
+                && msgId != MSGID_CHANNEL_OPEN_FAIL) {
+            AssertIntEQ(ChannelUpdatePeer(channel, TRAILING_PEER_CHANNEL,
+                        1024, 1024), WS_SUCCESS);
+        }
+    #ifdef WOLFSSH_TERM
+        channel->ptyReq = 1; /* window-change needs one */
+    #endif
+    }
+
+    trailingCbCount = 0;
+    return channel;
+}
+
+/* Sends a message past userauth without and with a trailing byte. Only the
+ * latter draws a PROTOCOL_ERROR disconnect, with no callback made, nothing
+ * changed, and nothing sent after it. The good message returns goodErr. */
+static void RunTrailingBytesChannelCase(const char* label, byte side,
+        byte msgId, const byte* fields, word32 fieldsSz, int goodErr)
+{
+    ChannelOpenHarness harness;
+    WOLFSSH_CHANNEL* channel;
+    byte payload[160];
+    byte in[256];
+    word32 inSz;
+    word32 payloadSz;
+    int trailing;
+    byte clientState;
+    byte serverState;
+
+    for (trailing = 0; trailing <= 1; trailing++) {
+        payloadSz = AppendData(payload, sizeof(payload), 0, fields, fieldsSz);
+        if (trailing)
+            payloadSz = AppendByte(payload, sizeof(payload), payloadSz, 0);
+        inSz = WrapPacket(msgId, payload, payloadSz, in, sizeof(in));
+
+        channel = InitTrailingHarness(&harness, side, msgId);
+        clientState = harness.ssh->clientState;
+        serverState = harness.ssh->serverState;
+        RepointHarnessInput(&harness, in, inSz);
+
+        (void)DoReceive(harness.ssh);
+        if (harness.ssh->error != (trailing ? WS_PARSE_E : goodErr)) {
+            Fail(("%s, trailing %d: error %d", label, trailing,
+                    trailing ? WS_PARSE_E : goodErr),
+                    ("%d", harness.ssh->error));
+        }
+        AssertIntEQ(harness.ssh->disconnected, trailing);
+        if (trailing) {
+            if (trailingCbCount != 0)
+                Fail(("%s: no callback", label), ("%d", trailingCbCount));
+            AssertIntEQ(harness.ssh->clientState, clientState);
+            AssertIntEQ(harness.ssh->serverState, serverState);
+            AssertIntEQ(harness.ssh->channelListSz, channel != NULL);
+            AssertIntEQ(harness.ssh->exitStatus, 0);
+        #ifdef WOLFSSH_AGENT
+            AssertIntEQ(harness.ssh->useAgent, 0);
+        #endif
+            if (channel != NULL) {
+                AssertTrue(harness.ssh->channelList == channel);
+                AssertIntEQ(channel->eofRxd, 0);
+                AssertIntEQ(channel->sessionGranted, 0);
+                AssertIntEQ(channel->inputBuffer.length, 0);
+                AssertIntEQ(channel->extDataBuffer.length, 0);
+                AssertIntEQ(channel->peerWindowSz,
+                        channel->openConfirmed ? 1024 : 0);
+                AssertIntEQ(channel->openConfirmed,
+                        msgId != MSGID_CHANNEL_OPEN_CONF
+                        && msgId != MSGID_CHANNEL_OPEN_FAIL);
+            }
+            AssertTrue(harness.io.outSz >= 10);
+            AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+                    MSGID_DISCONNECT);
+            AssertIntEQ(ReadUint32(harness.io.out + 6),
+                    WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+            AssertIntEQ(NextPacketOffset(harness.io.out, harness.io.outSz),
+                    harness.io.outSz);
+        }
+
+        FreeChannelOpenHarness(&harness);
+    }
+}
+
+/* A CHANNEL_REQUEST, wanting a reply, for RunTrailingBytesChannelCase(). */
+static void RunTrailingBytesRequestCase(byte side, const char* type,
+        const byte* tail, word32 tailSz)
+{
+    byte fields[128];
+    word32 sz;
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    sz = AppendString(fields, sizeof(fields), sz, type);
+    sz = AppendByte(fields, sizeof(fields), sz, 1);
+    sz = AppendData(fields, sizeof(fields), sz, tail, tailSz);
+    RunTrailingBytesChannelCase(type, side, MSGID_CHANNEL_REQUEST,
+            fields, sz, WS_SUCCESS);
+}
+
+/* A message whose layout is not known, or that is refused before its
+ * layout matters, is answered as ever with data at its end. */
+static void RunTrailingBytesAnsweredCase(byte side, byte msgId,
+        const byte* fields, word32 fieldsSz, byte replyId)
+{
+    ChannelOpenHarness harness;
+    byte in[256];
+    word32 inSz;
+
+    inSz = WrapPacket(msgId, fields, fieldsSz, in, sizeof(in));
+    /* Any id but the open's, so an open finds a channel in place. */
+    (void)InitTrailingHarness(&harness, side, MSGID_CHANNEL_REQUEST);
+    AssertIntEQ(ReplyToPacket(&harness, in, inSz), replyId);
+    AssertIntEQ(harness.ssh->disconnected, 0);
+    AssertIntEQ(harness.ssh->channelListSz, 1);
+
+    FreeChannelOpenHarness(&harness);
+}
+
+static void RunTrailingBytesAnsweredOpen(byte side, const char* type)
+{
+    byte fields[128];
+    word32 sz;
+
+    sz = AppendString(fields, sizeof(fields), 0, type);
+    sz = AppendUint32(fields, sizeof(fields), sz, TRAILING_PEER_CHANNEL + 1);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    sz = AppendString(fields, sizeof(fields), sz, "extra");
+    RunTrailingBytesAnsweredCase(side, MSGID_CHANNEL_OPEN, fields, sz,
+            MSGID_CHANNEL_OPEN_FAIL);
+}
+
+static void RunTrailingBytesAnsweredRequest(byte side, const char* type)
+{
+    byte fields[128];
+    word32 sz;
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    sz = AppendString(fields, sizeof(fields), sz, type);
+    sz = AppendByte(fields, sizeof(fields), sz, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "extra");
+    RunTrailingBytesAnsweredCase(side, MSGID_CHANNEL_REQUEST, fields, sz,
+            MSGID_CHANNEL_FAILURE);
+}
+
+static void RunTrailingBytesAnsweredGlobal(byte side, const char* name)
+{
+    byte fields[128];
+    word32 sz;
+
+    sz = AppendString(fields, sizeof(fields), 0, name);
+    sz = AppendByte(fields, sizeof(fields), sz, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "0.0.0.0");
+    sz = AppendUint32(fields, sizeof(fields), sz, 2222);
+    sz = AppendString(fields, sizeof(fields), sz, "extra");
+    RunTrailingBytesAnsweredCase(side, MSGID_GLOBAL_REQUEST, fields, sz,
+            MSGID_REQUEST_FAILURE);
+}
+
+/* The messages either side can receive. */
+static void RunTrailingBytesEitherSide(byte side)
+{
+    byte fields[128];
+    word32 sz;
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    RunTrailingBytesChannelCase("CHANNEL_EOF", side, MSGID_CHANNEL_EOF,
+            fields, sz, WS_EOF);
+    RunTrailingBytesChannelCase("CHANNEL_CLOSE", side, MSGID_CHANNEL_CLOSE,
+            fields, sz, WS_CHANNEL_CLOSED);
+    RunTrailingBytesChannelCase("CHANNEL_SUCCESS", side,
+            MSGID_CHANNEL_SUCCESS, fields, sz, WS_SUCCESS);
+    RunTrailingBytesChannelCase("CHANNEL_FAILURE", side,
+            MSGID_CHANNEL_FAILURE, fields, sz, WS_CHANREQ_FAILED);
+
+    sz = AppendUint32(fields, sizeof(fields), sz, 16);
+    RunTrailingBytesChannelCase("WINDOW_ADJUST", side,
+            MSGID_CHANNEL_WINDOW_ADJUST, fields, sz, WS_SUCCESS);
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    sz = AppendString(fields, sizeof(fields), sz, "data");
+    RunTrailingBytesChannelCase("CHANNEL_DATA", side, MSGID_CHANNEL_DATA,
+            fields, sz, WS_CHAN_RXD);
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    sz = AppendUint32(fields, sizeof(fields), sz,
+            CHANNEL_EXTENDED_DATA_STDERR);
+    sz = AppendString(fields, sizeof(fields), sz, "data");
+    RunTrailingBytesChannelCase("EXTENDED_DATA", side,
+            MSGID_CHANNEL_EXTENDED_DATA, fields, sz, WS_EXTDATA);
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    sz = AppendUint32(fields, sizeof(fields), sz, TRAILING_PEER_CHANNEL);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    RunTrailingBytesChannelCase("OPEN_CONFIRMATION", side,
+            MSGID_CHANNEL_OPEN_CONF, fields, sz, WS_SUCCESS);
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 0);
+    sz = AppendUint32(fields, sizeof(fields), sz,
+            OPEN_ADMINISTRATIVELY_PROHIBITED);
+    sz = AppendString(fields, sizeof(fields), sz, "no");
+    sz = AppendString(fields, sizeof(fields), sz, "en");
+    RunTrailingBytesChannelCase("OPEN_FAILURE", side,
+            MSGID_CHANNEL_OPEN_FAIL, fields, sz, WS_CHANOPEN_FAILED);
+
+    sz = AppendUint32(fields, sizeof(fields), 0, 3);
+    RunTrailingBytesRequestCase(side, "exit-status", fields, sz);
+
+    sz = AppendString(fields, sizeof(fields), 0, "TERM");
+    sz = AppendByte(fields, sizeof(fields), sz, 0);
+    sz = AppendString(fields, sizeof(fields), sz, "message");
+    sz = AppendString(fields, sizeof(fields), sz, "en");
+    RunTrailingBytesRequestCase(side, "exit-signal", fields, sz);
+
+    RunTrailingBytesAnsweredRequest(side, "unknown@example.com");
+    RunTrailingBytesAnsweredOpen(side, "unknown@example.com");
+    RunTrailingBytesAnsweredGlobal(side, "unknown@example.com");
+}
+
 /* The tests below drive a client-side session. With NO_WOLFSSH_CLIENT the
  * message filter has no client branch, so every message on such a session is
  * refused and those tests cannot run. */
@@ -5635,6 +5971,80 @@ static void TestTrailingBytesDisconnectClient(void)
     sz = AppendString(fields, sizeof(fields), sz, "g");
     RunTrailingBytesClientCase("KEXDH_GEX_GROUP", MSGID_KEXDH_GEX_GROUP,
             ID_DH_GEX_SHA256, fields, sz);
+#endif
+}
+
+
+static void TestTrailingBytesChannelClient(void)
+{
+#if defined(WOLFSSH_AGENT) || defined(WOLFSSH_FWD)
+    ChannelOpenHarness harness;
+    byte in[256];
+    word32 inSz;
+    int trailing;
+#endif
+
+    RunTrailingBytesEitherSide(WOLFSSH_ENDPOINT_CLIENT);
+
+    /* Refused by a client whatever they carry. */
+    RunTrailingBytesAnsweredRequest(WOLFSSH_ENDPOINT_CLIENT, "shell");
+    RunTrailingBytesAnsweredOpen(WOLFSSH_ENDPOINT_CLIENT, "session");
+    RunTrailingBytesAnsweredGlobal(WOLFSSH_ENDPOINT_CLIENT, "tcpip-forward");
+
+#ifdef WOLFSSH_AGENT
+    /* Not asked for, so refused before the end is checked. */
+    RunTrailingBytesAnsweredOpen(WOLFSSH_ENDPOINT_CLIENT,
+            "auth-agent@openssh.com");
+
+    for (trailing = 0; trailing <= 1; trailing++) {
+        inSz = BuildChannelOpenPacket("auth-agent@openssh.com",
+                TRAILING_PEER_CHANNEL, 1024, 1024, (const byte*)"", trailing,
+                in, sizeof(in));
+        (void)InitTrailingHarness(&harness, WOLFSSH_ENDPOINT_CLIENT,
+                MSGID_CHANNEL_OPEN);
+        AssertNotNull(harness.ssh->agent =
+                wolfSSH_AGENT_new(harness.ctx->heap));
+        AssertIntEQ(wolfSSH_AGENT_enable(harness.ssh, 1), WS_SUCCESS);
+        harness.ssh->agent->channel = 99;
+        harness.ssh->connectState = CONNECT_CLIENT_CHANNEL_AGENT_REQUEST_SENT;
+        RepointHarnessInput(&harness, in, inSz);
+
+        (void)DoReceive(harness.ssh);
+        AssertIntEQ(harness.ssh->error, trailing ? WS_PARSE_E : WS_SUCCESS);
+        AssertIntEQ(harness.ssh->agent->channel,
+                trailing ? 99 : TRAILING_PEER_CHANNEL);
+        AssertIntEQ(trailingCbCount, !trailing);
+        AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+                trailing ? MSGID_DISCONNECT : MSGID_CHANNEL_OPEN_CONF);
+        FreeChannelOpenHarness(&harness);
+    }
+#endif
+
+#ifdef WOLFSSH_FWD
+    for (trailing = 0; trailing <= 1; trailing++) {
+        byte extra[64];
+        word32 extraSz;
+
+        extraSz = BuildDirectTcpipExtra("0.0.0.0", 2222, "127.0.0.1", 9,
+                extra, sizeof(extra));
+        if (trailing)
+            extraSz = AppendByte(extra, sizeof(extra), extraSz, 0);
+        inSz = BuildChannelOpenPacket("forwarded-tcpip",
+                TRAILING_PEER_CHANNEL, 1024, 1024, extra, extraSz,
+                in, sizeof(in));
+        (void)InitTrailingHarness(&harness, WOLFSSH_ENDPOINT_CLIENT,
+                MSGID_CHANNEL_OPEN);
+        AssertIntEQ(wolfSSH_SetFwdRemoteMatch(harness.ssh,
+                    WOLFSSH_FWD_MATCH_OFF), WS_SUCCESS);
+        RepointHarnessInput(&harness, in, inSz);
+
+        (void)DoReceive(harness.ssh);
+        AssertIntEQ(harness.ssh->error, trailing ? WS_PARSE_E : WS_SUCCESS);
+        AssertIntEQ(trailingCbCount == 0, trailing);
+        AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+                trailing ? MSGID_DISCONNECT : MSGID_CHANNEL_OPEN_CONF);
+        FreeChannelOpenHarness(&harness);
+    }
 #endif
 }
 
@@ -11508,6 +11918,88 @@ static void TestTrailingBytesDisconnect(void)
 #ifdef WOLFSSH_ALLOW_USERAUTH_NONE
     sz = AppendString(fields, sizeof(fields), userSz, "none");
     RunTrailingBytesCase("none", MSGID_USERAUTH_REQUEST, fields, sz);
+#endif
+}
+
+static void TestTrailingBytesChannel(void)
+{
+    byte fields[128];
+    word32 sz;
+
+    RunTrailingBytesEitherSide(WOLFSSH_ENDPOINT_SERVER);
+
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER, "shell", NULL, 0);
+
+    sz = AppendString(fields, sizeof(fields), 0, "sftp");
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER, "exec", fields, sz);
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER, "subsystem",
+            fields, sz);
+
+    sz = AppendString(fields, sizeof(fields), 0, "LANG");
+    sz = AppendString(fields, sizeof(fields), sz, "C");
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER, "env", fields, sz);
+
+#ifdef WOLFSSH_TERM
+    sz = AppendString(fields, sizeof(fields), 0, "xterm");
+    sz = AppendUint32(fields, sizeof(fields), sz, 80);
+    sz = AppendUint32(fields, sizeof(fields), sz, 24);
+    sz = AppendUint32(fields, sizeof(fields), sz, 0);
+    sz = AppendUint32(fields, sizeof(fields), sz, 0);
+    sz = AppendStringSz(fields, sizeof(fields), sz, "", 1); /* TTY_OP_END */
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER, "pty-req",
+            fields, sz);
+#endif
+#if defined(WOLFSSH_SHELL) && defined(WOLFSSH_TERM)
+    sz = AppendUint32(fields, sizeof(fields), 0, 80);
+    sz = AppendUint32(fields, sizeof(fields), sz, 24);
+    sz = AppendUint32(fields, sizeof(fields), sz, 0);
+    sz = AppendUint32(fields, sizeof(fields), sz, 0);
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER, "window-change",
+            fields, sz);
+#endif
+#ifdef WOLFSSH_AGENT
+    RunTrailingBytesRequestCase(WOLFSSH_ENDPOINT_SERVER,
+            "auth-agent-req@openssh.com", NULL, 0);
+#endif
+
+    sz = AppendString(fields, sizeof(fields), 0, "session");
+    sz = AppendUint32(fields, sizeof(fields), sz, TRAILING_PEER_CHANNEL);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    RunTrailingBytesChannelCase("session open", WOLFSSH_ENDPOINT_SERVER,
+            MSGID_CHANNEL_OPEN, fields, sz, WS_SUCCESS);
+    /* A second session is refused whatever it carries. */
+    RunTrailingBytesAnsweredOpen(WOLFSSH_ENDPOINT_SERVER, "session");
+
+#ifdef WOLFSSH_FWD
+    sz = AppendString(fields, sizeof(fields), 0, "direct-tcpip");
+    sz = AppendUint32(fields, sizeof(fields), sz, TRAILING_PEER_CHANNEL);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    sz = AppendUint32(fields, sizeof(fields), sz, 1024);
+    sz = AppendString(fields, sizeof(fields), sz, "127.0.0.1");
+    sz = AppendUint32(fields, sizeof(fields), sz, 80);
+    sz = AppendString(fields, sizeof(fields), sz, "127.0.0.1");
+    sz = AppendUint32(fields, sizeof(fields), sz, 9);
+    RunTrailingBytesChannelCase("direct-tcpip open", WOLFSSH_ENDPOINT_SERVER,
+            MSGID_CHANNEL_OPEN, fields, sz, WS_SUCCESS);
+
+    sz = AppendString(fields, sizeof(fields), 0, "tcpip-forward");
+    sz = AppendByte(fields, sizeof(fields), sz, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "0.0.0.0");
+    sz = AppendUint32(fields, sizeof(fields), sz, 2222);
+    RunTrailingBytesChannelCase("tcpip-forward", WOLFSSH_ENDPOINT_SERVER,
+            MSGID_GLOBAL_REQUEST, fields, sz, WS_SUCCESS);
+
+    sz = AppendString(fields, sizeof(fields), 0, "cancel-tcpip-forward");
+    sz = AppendByte(fields, sizeof(fields), sz, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "0.0.0.0");
+    sz = AppendUint32(fields, sizeof(fields), sz, 2222);
+    RunTrailingBytesChannelCase("cancel-tcpip-forward",
+            WOLFSSH_ENDPOINT_SERVER, MSGID_GLOBAL_REQUEST, fields, sz,
+            WS_SUCCESS);
+#else
+    /* Not built in, so unknown. */
+    RunTrailingBytesAnsweredGlobal(WOLFSSH_ENDPOINT_SERVER, "tcpip-forward");
 #endif
 }
 
@@ -28180,6 +28672,7 @@ int main(int argc, char** argv)
 #endif
     TestClientBannerBehindServiceAccept();
     TestTrailingBytesDisconnectClient();
+    TestTrailingBytesChannelClient();
     TestChannelOpenRejectedBeforeKex(CONNECT_CLIENT_KEXINIT_SENT);
     TestChannelOpenRejectedBeforeKex(CONNECT_CLIENT_KEXDH_INIT_SENT);
     TestSessionOnClientSendsOpenFail();
@@ -28312,6 +28805,7 @@ int main(int argc, char** argv)
     TestUserAuthBeforeServiceRequestDisconnects();
     TestUserAuthPipelinedAfterServiceRequest();
     TestTrailingBytesDisconnect();
+    TestTrailingBytesChannel();
     TestPostAuthUserAuthRequestWiped();
     TestShortPaddingPacketWiped();
     TestPendingUserAuthPacketKept();
