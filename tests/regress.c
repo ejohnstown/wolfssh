@@ -5148,6 +5148,40 @@ static void RunTrailingBytesChannelCase(const char* label, byte side,
     }
 }
 
+/* The extensions are acted on as they parse, so check that none was. */
+static void RunTrailingBytesExtInfoCase(byte side)
+{
+    ChannelOpenHarness harness;
+    byte payload[64];
+    byte in[128];
+    word32 inSz;
+    word32 payloadSz;
+    int trailing;
+
+    for (trailing = 0; trailing <= 1; trailing++) {
+        payloadSz = BuildExtInfoSigAlgs(payload, sizeof(payload), "unknown");
+        if (trailing)
+            payloadSz = AppendByte(payload, sizeof(payload), payloadSz, 0);
+        inSz = WrapPacket(MSGID_EXT_INFO, payload, payloadSz, in, sizeof(in));
+
+        (void)InitTrailingHarness(&harness, side, MSGID_EXT_INFO);
+        RepointHarnessInput(&harness, in, inSz);
+
+        (void)DoReceive(harness.ssh);
+        AssertIntEQ(harness.ssh->error, trailing ? WS_PARSE_E : WS_SUCCESS);
+        AssertIntEQ(harness.ssh->peerSigAlgsSeen, !trailing);
+        AssertIntEQ(harness.ssh->disconnected, trailing);
+        if (trailing) {
+            AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
+                    MSGID_DISCONNECT);
+            AssertIntEQ(ReadUint32(harness.io.out + 6),
+                    WOLFSSH_DISCONNECT_PROTOCOL_ERROR);
+        }
+
+        FreeChannelOpenHarness(&harness);
+    }
+}
+
 /* A CHANNEL_REQUEST, wanting a reply, for RunTrailingBytesChannelCase(). */
 static void RunTrailingBytesRequestCase(byte side, const char* type,
         const byte* tail, word32 tailSz)
@@ -5278,6 +5312,8 @@ static void RunTrailingBytesEitherSide(byte side)
     sz = AppendString(fields, sizeof(fields), sz, "message");
     sz = AppendString(fields, sizeof(fields), sz, "en");
     RunTrailingBytesRequestCase(side, "exit-signal", fields, sz);
+
+    RunTrailingBytesExtInfoCase(side);
 
     RunTrailingBytesAnsweredRequest(side, "unknown@example.com");
     RunTrailingBytesAnsweredOpen(side, "unknown@example.com");

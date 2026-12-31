@@ -10840,6 +10840,21 @@ static int DoExtInfo(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
 
     ret = GetUint32(&extCount, buf, len, idx);
 
+    if (ret == WS_SUCCESS) {
+        /* Walk the extensions so the end is checked before any is acted on.
+         * The parse below reports a bad length. */
+        word32 begin = *idx;
+        int walk = WS_SUCCESS;
+
+        for (i = 0; walk == WS_SUCCESS && i < extCount; i++) {
+            walk = GetSkip(buf, len, &begin);
+            if (walk == WS_SUCCESS)
+                walk = GetSkip(buf, len, &begin);
+        }
+        if (walk == WS_SUCCESS)
+            ret = CheckMsgEnd(ssh, len, begin);
+    }
+
     for (i = 0; ret == WS_SUCCESS && i < extCount; i++) {
         ret = GetStringRef(&extNameSz, &extName, buf, len, idx);
 
