@@ -21,7 +21,8 @@ if BUILD_NETX
 if BUILD_SERVER
 if BUILD_CLIENT
 check_PROGRAMS  += tests/netx.test
-tests_netx_test_SOURCES      = tests/netx.c
+tests_netx_test_SOURCES      = tests/netx.c ide/THREADX/echoserver.c \
+                               ide/THREADX/echoserver.h
 tests_netx_test_CPPFLAGS     = -DWOLFSSH_TEST_INTERNAL $(AM_CPPFLAGS)
 tests_netx_test_LDADD        = src/libwolfssh_test.la
 tests_netx_test_DEPENDENCIES = src/libwolfssh_test.la

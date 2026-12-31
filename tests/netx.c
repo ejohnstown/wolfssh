@@ -46,6 +46,7 @@
 
 #include <wolfssh/ssh.h>
 #include <wolfssh/internal.h>
+#include "ide/THREADX/echoserver.h"
 
 /* The key buffers are only there without a filesystem. This test never needs
  * one, so take them either way. */
@@ -55,6 +56,7 @@
 #include <wolfssh/certs_test.h>
 
 #define TEST_PORT        22
+#define EXAMPLE_PORT     2222
 #define TEST_STACK_SZ    (128 * 1024)
 #define TEST_IP_STACK_SZ (16 * 1024)
 #define TEST_ARP_SZ      1024
@@ -68,12 +70,16 @@
 
 static const char testUser[] = "netx";
 static const char testPassword[] = "threadx";
+static const char exampleUser[] = "jill";
+static const char examplePassword[] = "upthehill";
 
 typedef enum TestKind {
     TEST_ECHO,        /* handshake, then echo data, with a rekey half way */
     TEST_DISCONNECT,  /* server drops the TCP connection after handshake */
     TEST_ABORT,       /* a blocked client read is aborted */
-    TEST_HELD         /* client is freed holding a partly read packet */
+    TEST_HELD,        /* client is freed holding a partly read packet */
+    TEST_EXAMPLE,     /* echo with the server in ide/THREADX */
+    TEST_EXAMPLE_AUTH /* that server turns away a bad password */
 } TestKind;
 
 typedef struct TestCase {
@@ -104,7 +110,13 @@ static const TestCase testCases[] = {
     { "aborted wait returns to the caller", TEST_ABORT, NX_WAIT_FOREVER,
         TEST_WINDOW, 0, 0, 0 },
     { "free with a packet held", TEST_HELD, NX_WAIT_FOREVER, TEST_WINDOW,
-        0, 0, 0 }
+        0, 0, 0 },
+    { "example server, echo and rekey", TEST_EXAMPLE, NX_WAIT_FOREVER,
+        TEST_WINDOW, 64 * 1024, 0, 0 },
+    { "example server, bad password", TEST_EXAMPLE_AUTH, NX_WAIT_FOREVER,
+        TEST_WINDOW, 0, 0, 0 },
+    { "example server, next client", TEST_EXAMPLE, NX_NO_WAIT,
+        TEST_WINDOW, 64 * 1024, 0, 0 }
 };
 #define TEST_CASES (sizeof(testCases) / sizeof(testCases[0]))
 
@@ -213,8 +225,14 @@ static int ClientUserAuth(byte authType, WS_UserAuthData* authData, void* ctx)
     WOLFSSH_UNUSED(ctx);
     if (authType != WOLFSSH_USERAUTH_PASSWORD)
         return WOLFSSH_USERAUTH_FAILURE;
-    authData->sf.password.password = (const byte*)testPassword;
-    authData->sf.password.passwordSz = sizeof(testPassword) - 1;
+    if (curCase->kind == TEST_EXAMPLE) {
+        authData->sf.password.password = (const byte*)examplePassword;
+        authData->sf.password.passwordSz = sizeof(examplePassword) - 1;
+    }
+    else {
+        authData->sf.password.password = (const byte*)testPassword;
+        authData->sf.password.passwordSz = sizeof(testPassword) - 1;
+    }
     return WOLFSSH_USERAUTH_SUCCESS;
 }
 
@@ -410,9 +428,12 @@ static int ClientEcho(WOLFSSH* ssh, const TestCase* tc)
     while (done < tc->total) {
         sz = NextChunk(tc->total - done);
         /* Never repeats on a segment or chunk boundary, so that lost and
-         * resent bytes show. SSH's MAC would also catch them. */
-        for (i = 0; i < sz; i++)
-            out[i] = (byte)((done + i) * 31 + ((done + i) >> 8));
+         * resent bytes show. SSH's MAC would also catch them. Printable, as
+         * the example server stops on a Ctrl-C. */
+        for (i = 0; i < sz; i++) {
+            out[i] = (byte)('0' +
+                    (((done + i) * 31 + ((done + i) >> 8)) & 0x3F));
+        }
 
         if (!rekeyed && done >= tc->total / 2) {
             rekeyed = wolfSSH_TriggerKeyExchange(ssh);
@@ -429,6 +450,12 @@ static int ClientEcho(WOLFSSH* ssh, const TestCase* tc)
 
 done:
     return ret;
+}
+
+
+static int IsExample(const TestCase* tc)
+{
+    return tc->kind == TEST_EXAMPLE || tc->kind == TEST_EXAMPLE_AUTH;
 }
 
 
@@ -457,11 +484,13 @@ static int RunClient(const TestCase* tc)
     wolfSSH_SetIOSend(ctx, CountingSend);
     wolfSSH_SetUserAuth(ctx, ClientUserAuth);
     wolfSSH_CTX_SetPublicKeyCheck(ctx, AcceptHostKey);
-    CHECK(wolfSSH_SetUsername(ssh, testUser) == WS_SUCCESS);
+    CHECK(wolfSSH_SetUsername(ssh,
+                IsExample(tc) ? exampleUser : testUser) == WS_SUCCESS);
     CHECK(wolfSSH_SetIO_NetX(ssh, &clientSocket, tc->wait) == WS_SUCCESS);
 
     CHECK(nx_tcp_client_socket_connect(&clientSocket,
-                IP_ADDRESS(10, 0, 0, 2), TEST_PORT, TEST_NET_WAIT)
+                IP_ADDRESS(10, 0, 0, 2),
+                IsExample(tc) ? EXAMPLE_PORT : TEST_PORT, TEST_NET_WAIT)
             == NX_SUCCESS);
 
     if (tc->kind == TEST_HELD) {
@@ -476,9 +505,13 @@ static int RunClient(const TestCase* tc)
     do {
         rc = wolfSSH_connect(ssh);
     } while (rc != WS_SUCCESS && ShouldRetry(ssh, rc));
+    if (tc->kind == TEST_EXAMPLE_AUTH) {
+        CHECK(rc != WS_SUCCESS);
+        goto done;
+    }
     CHECK(rc == WS_SUCCESS);
 
-    if (tc->kind == TEST_ECHO) {
+    if (tc->kind == TEST_ECHO || tc->kind == TEST_EXAMPLE) {
         CHECK(ClientEcho(ssh, tc) == 0);
         Shutdown(ssh);
     }
@@ -548,8 +581,11 @@ static int RunCase(const TestCase* tc)
                 NX_IP_TIME_TO_LIVE, tc->window, NX_NULL, NX_NULL));
     CHECK_SETUP(nx_tcp_client_socket_bind(&clientSocket, NX_ANY_PORT,
                 TEST_NET_WAIT));
-    tx_semaphore_put(&serverGo);
-    tx_semaphore_get(&serverReady, TX_WAIT_FOREVER);
+    serverResult = 0;
+    if (!IsExample(tc)) {
+        tx_semaphore_put(&serverGo);
+        tx_semaphore_get(&serverReady, TX_WAIT_FOREVER);
+    }
 
     if (tc->packetsLeft != 0) {
         /* Unacknowledged data must not take the whole pool, or there is no
@@ -567,7 +603,8 @@ static int RunCase(const TestCase* tc)
 
     while (takenCount > 0)
         nx_packet_release(taken[--takenCount]);
-    tx_semaphore_get(&serverDone, TX_WAIT_FOREVER);
+    if (!IsExample(tc))
+        tx_semaphore_get(&serverDone, TX_WAIT_FOREVER);
     nx_tcp_client_socket_unbind(&clientSocket);
     CHECK_SETUP(nx_tcp_socket_delete(&clientSocket));
 
@@ -651,6 +688,7 @@ void tx_application_define(void* unusedMemory)
                 0, serverStack, TEST_STACK_SZ, 4, 4, 1, TX_AUTO_START));
     CHECK_SETUP(tx_thread_create(&clientThread, (CHAR*)"client", ClientEntry,
                 0, clientStack, TEST_STACK_SZ, 4, 4, 1, TX_AUTO_START));
+    CHECK_SETUP(EchoServerStart(&serverIp, EXAMPLE_PORT, 4));
 }
 
 

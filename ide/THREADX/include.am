@@ -2,4 +2,7 @@
 # included from Top Level Makefile.am
 # All paths should be given relative to the root
 
+EXTRA_DIST+= ide/THREADX/README.md
+EXTRA_DIST+= ide/THREADX/echoserver.c
+EXTRA_DIST+= ide/THREADX/echoserver.h
 EXTRA_DIST+= ide/THREADX/user_settings.h
