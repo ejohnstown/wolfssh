@@ -5918,7 +5918,12 @@ static void RunTrailingBytesClientCase(const char* label, byte msgId,
         wolfSSH_CTX_SetPublicKeyCheck(harness.ctx, CountRejectHostKeyCb);
         harness.ssh->serverState = SERVER_KEXINIT_DONE;
         if (kexId == ID_NONE) {
-            harness.ssh->connectState = CONNECT_CLIENT_USERAUTH_REQUEST_SENT;
+            harness.ssh->connectState = (msgId == MSGID_SERVICE_ACCEPT) ?
+                CONNECT_CLIENT_USERAUTH_REQUEST_SENT :
+                CONNECT_CLIENT_USERAUTH_SENT;
+        #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+            harness.ssh->kbRequestSent = (msgId == MSGID_USERAUTH_INFO_REQUEST);
+        #endif
         }
         else {
             harness.ssh->connectState = CONNECT_CLIENT_KEXDH_INIT_SENT;
@@ -5936,6 +5941,9 @@ static void RunTrailingBytesClientCase(const char* label, byte msgId,
         if (trailing) {
             AssertIntEQ(hostKeyCbCount, 0);
             AssertIntEQ(harness.ssh->serverState, SERVER_KEXINIT_DONE);
+        #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+            AssertIntEQ(harness.ssh->kbAuth.promptCount, 0);
+        #endif
             AssertTrue(harness.io.outSz >= 10);
             AssertIntEQ(ParseMsgId(harness.io.out, harness.io.outSz),
                     MSGID_DISCONNECT);
@@ -5958,6 +5966,23 @@ static void TestTrailingBytesDisconnectClient(void)
     sz = AppendString(fields, sizeof(fields), 0, "ssh-userauth");
     RunTrailingBytesClientCase("SERVICE_ACCEPT", MSGID_SERVICE_ACCEPT,
             ID_NONE, fields, sz);
+
+    /* No method to try, so the good failure ends in an error too. */
+    sz = AppendString(fields, sizeof(fields), 0, "unknown");
+    sz = AppendByte(fields, sizeof(fields), sz, 0);
+    RunTrailingBytesClientCase("USERAUTH_FAILURE", MSGID_USERAUTH_FAILURE,
+            ID_NONE, fields, sz);
+
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+    sz = AppendString(fields, sizeof(fields), 0, "name");
+    sz = AppendString(fields, sizeof(fields), sz, "instruction");
+    sz = AppendString(fields, sizeof(fields), sz, ""); /* language tag */
+    sz = AppendUint32(fields, sizeof(fields), sz, 1);
+    sz = AppendString(fields, sizeof(fields), sz, "Password: ");
+    sz = AppendByte(fields, sizeof(fields), sz, 0);
+    RunTrailingBytesClientCase("INFO_REQUEST", MSGID_USERAUTH_INFO_REQUEST,
+            ID_NONE, fields, sz);
+#endif
 
     sz = AppendString(fields, sizeof(fields), 0, "host key");
     sz = AppendString(fields, sizeof(fields), sz, "f");

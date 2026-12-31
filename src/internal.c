@@ -13147,6 +13147,9 @@ static int DoUserAuthFailure(WOLFSSH* ssh,
     if (ret == WS_SUCCESS)
         ret = GetBoolean(&partialSuccess, buf, len, idx);
 
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, *idx);
+
     if (ret == WS_SUCCESS) {
         word32 i;
 
@@ -13246,6 +13249,7 @@ static int DoUserAuthBanner(WOLFSSH* ssh, byte* buf, word32 len, word32* idx)
     if (ret == WS_SUCCESS)
         ret = GetSkip(buf, len, idx);
 
+    /* Data past the language tag is ignored, as OpenSSH does. */
     if (ret == WS_SUCCESS) {
         if (ssh->ctx->showBanner) {
             WLOG(WS_LOG_INFO, "%s", banner);
@@ -13334,6 +13338,9 @@ static int DoUserAuthInfoRequest(WOLFSSH* ssh, byte* buf, word32 len,
             }
         }
     }
+
+    if (ret == WS_SUCCESS)
+        ret = CheckMsgEnd(ssh, len, begin);
 
     if (ret == WS_SUCCESS) {
         *idx += len;
