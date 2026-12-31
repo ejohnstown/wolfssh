@@ -68,11 +68,16 @@ jobs:
         rm -rf test/cmake/filex
         ./scripts/build_nxd64.sh
 
+    # The options after the include paths are the ones build_nxd64.sh gives
+    # NetXDuo and ThreadX. They change the size of NX_TCP_SOCKET and others, so
+    # anything that uses those structures has to be built with them too.
     - name: Set NetXDuo build flags
       run: |
         NX=${{ github.workspace }}/netxduo_src
-        echo "NX_CPPFLAGS=-I$NX/common/inc -I$NX/ports/linux/gnu/inc -I$NX/test/cmake/netxduo64/build/libs/inc" >> $GITHUB_ENV
-        echo "NX_LDFLAGS=-L$NX/test/cmake/netxduo64/build/default_build_coverage/netxduo -L$NX/test/cmake/netxduo64/build/libs/threadx" >> $GITHUB_ENV
+        NXB=$NX/test/cmake/netxduo64/build
+        echo "NX_CPPFLAGS=-I$NX/common/inc -I$NX/ports/linux/gnu/inc -I$NXB/libs/inc -I$NXB/default_build_coverage/netxduo/custom_inc -DTX_INCLUDE_USER_DEFINE_FILE -DNX_INCLUDE_USER_DEFINE_FILE -DNX_TAHI_ENABLE -DNX_MAX_PHYSICAL_INTERFACES=4 -DNX_ENABLE_IPV6_PATH_MTU_DISCOVERY" >> $GITHUB_ENV
+        echo "NX_LDFLAGS=-L$NXB/default_build_coverage/netxduo -L$NXB/libs/threadx" >> $GITHUB_ENV
+        echo "NX_LIBPATH=$NXB/default_build_coverage/netxduo:$NXB/libs/threadx" >> $GITHUB_ENV
 
     # wolfSSH links against this, so it is installed into build-dir.
     - name: Build and install wolfSSL
@@ -94,21 +99,29 @@ jobs:
       run: ./autogen.sh
 
     # libthreadx.so leaves tx_application_define for the application to
-    # supply, so any executable link (including configure's link probes)
-    # fails without --allow-shlib-undefined. Build only; nothing is run.
+    # supply, so configure's link probes and apps/wolfssh-options fail to
+    # link without --allow-shlib-undefined. tests/netx.test does supply it.
     - name: configure
       working-directory: ./wolfssh/
       run: |
-        ./configure --enable-keygen --enable-sftp --enable-scp --enable-fwd \
+        ./configure --enable-netx --enable-keygen --enable-sftp --enable-scp --enable-fwd \
           --enable-agent --enable-certs --enable-keyboard-interactive \
-          --disable-examples \
-          CPPFLAGS="-I${{ github.workspace }}/build-dir/include -DTHREADX -DWOLFSSH_USER_IO $NX_CPPFLAGS" \
+          CPPFLAGS="-I${{ github.workspace }}/build-dir/include -DTHREADX $NX_CPPFLAGS" \
           LDFLAGS="-L${{ github.workspace }}/build-dir/lib $NX_LDFLAGS -Wl,--allow-shlib-undefined" \
           LIBS="-lnetxduo -lthreadx"
 
-    # Build the library only. Under WOLFSSH_USER_IO the apps and examples
-    # include a userio_template.h the port has to provide, and
-    # --enable-fwd builds examples/portfwd even with --disable-examples.
     - name: make
       working-directory: ./wolfssh/
-      run: make src/libwolfssh.la
+      run: make
+
+    # Runs tests/netx.test: a client and server over NetXDuo's RAM driver.
+    - name: make check
+      working-directory: ./wolfssh/
+      run: |
+        export LD_LIBRARY_PATH="${{ github.workspace }}/build-dir/lib:$NX_LIBPATH"
+        make check
+
+    - name: Show the test log
+      if: failure()
+      working-directory: ./wolfssh/
+      run: cat tests/*.log || true

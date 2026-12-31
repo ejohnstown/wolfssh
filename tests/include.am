@@ -5,12 +5,27 @@
 # unit.test and regress.test drive the library alone and gate their per-side
 # cases internally. The rest link examples/echoserver, examples/client, or
 # both, so they only exist when the matching half of the library was built.
+# A NetX build has no BSD sockets for these, and runs tests/netx.test alone.
+if !BUILD_NETX
 check_PROGRAMS  += tests/unit.test tests/regress.test
 
 if BUILD_SERVER
 check_PROGRAMS  += tests/api.test
 if BUILD_CLIENT
 check_PROGRAMS  += tests/testsuite.test tests/kex.test
+endif
+endif
+endif
+
+if BUILD_NETX
+if BUILD_SERVER
+if BUILD_CLIENT
+check_PROGRAMS  += tests/netx.test
+tests_netx_test_SOURCES      = tests/netx.c
+tests_netx_test_CPPFLAGS     = -DWOLFSSH_TEST_INTERNAL $(AM_CPPFLAGS)
+tests_netx_test_LDADD        = src/libwolfssh_test.la
+tests_netx_test_DEPENDENCIES = src/libwolfssh_test.la
+endif
 endif
 endif
 
@@ -38,6 +53,7 @@ tests_testsuite_test_LDADD   = src/libwolfssh.la
 tests_testsuite_test_DEPENDENCIES = src/libwolfssh.la
 
 # auth.c drives both wolfSSH_accept() and wolfSSH_connect().
+if !BUILD_NETX
 if BUILD_KEYBOARD_INTERACTIVE
 if BUILD_SERVER
 if BUILD_CLIENT
@@ -48,6 +64,7 @@ tests_auth_test_SOURCES      = tests/auth.c tests/auth.h \
 tests_auth_test_CPPFLAGS     = -DNO_MAIN_DRIVER $(AM_CPPFLAGS)
 tests_auth_test_LDADD        = src/libwolfssh.la
 tests_auth_test_DEPENDENCIES = src/libwolfssh.la
+endif
 endif
 endif
 endif

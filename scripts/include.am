@@ -3,7 +3,9 @@
 # All paths should be given relative to the root
 
 # Every script here starts examples/echoserver and drives a client example
-# against it, so all of them need both halves of the library.
+# against it, so all of them need both halves of the library. A NetX build has
+# no examples.
+if !BUILD_NETX
 if BUILD_SERVER
 if BUILD_CLIENT
 
@@ -33,6 +35,7 @@ dist_noinst_SCRIPTS+= scripts/openssh-mldsa-interop.test
 dist_noinst_SCRIPTS+= scripts/fwd.test
 dist_noinst_SCRIPTS+= scripts/fwd-bulk.test
 dist_noinst_SCRIPTS+= scripts/fwd-lost.test
+endif
 endif
 endif
 

@@ -310,6 +310,11 @@ AC_ARG_ENABLE([fwd],
     [AS_HELP_STRING([--enable-fwd],[Enable TCP/IP Forwarding support (default: disabled)])],
     [ENABLED_FWD=$enableval],[ENABLED_FWD=no])
 
+# NetX I/O
+AC_ARG_ENABLE([netx],
+    [AS_HELP_STRING([--enable-netx],[Enable native ThreadX NetX I/O in place of BSD sockets (default: disabled)])],
+    [ENABLED_NETX=$enableval],[ENABLED_NETX=no])
+
 # pseudo-terminal
 AC_ARG_ENABLE([term],
     [AS_HELP_STRING([--disable-term],[Disable pseudo-terminal support (default: enabled)])],
@@ -672,6 +677,13 @@ AC_CONFIG_LINKS([keys/gretel-key-rsa.pub:keys/gretel-key-rsa.pub
                  keys/server-key-mldsa87es384:keys/server-key-mldsa87es384
                  keys/server-key-rsa.pem:keys/server-key-rsa.pem])
 
+# The examples, the apps on sockets, and most of the tests need BSD sockets.
+AS_IF([test "x$ENABLED_NETX" = "xyes"],
+      [AS_IF([test "x$ENABLED_SSHD" = "xyes" || test "x$ENABLED_SSHCLIENT" = "xyes"],
+             [AC_MSG_ERROR([--enable-netx does not support --enable-sshd or --enable-sshclient.])])
+       ENABLED_EXAMPLES=no
+       AM_CPPFLAGS="$AM_CPPFLAGS -DWOLFSSH_NETX"])
+
 # Set the automake conditionals.
 AM_CONDITIONAL([BUILD_SERVER],[test "x$ENABLED_SERVER" = "xyes"])
 AM_CONDITIONAL([BUILD_CLIENT],[test "x$ENABLED_CLIENT" = "xyes"])
@@ -683,7 +695,9 @@ AM_CONDITIONAL([BUILD_PBKDF_BCRYPT],[test "x$ENABLED_PBKDF_BCRYPT" = "xyes"])
 AM_CONDITIONAL([BUILD_SNTRUP761],[test "x$ENABLED_SNTRUP761" = "xyes"])
 AM_CONDITIONAL([BUILD_SCP],[test "x$ENABLED_SCP" = "xyes"])
 AM_CONDITIONAL([BUILD_SFTP],[test "x$ENABLED_SFTP" = "xyes"])
-AM_CONDITIONAL([BUILD_FWD],[test "x$ENABLED_FWD" = "xyes"])
+dnl BUILD_FWD only covers the portfwd example.
+AM_CONDITIONAL([BUILD_FWD],[test "x$ENABLED_FWD" = "xyes" && test "x$ENABLED_NETX" != "xyes"])
+AM_CONDITIONAL([BUILD_NETX],[test "x$ENABLED_NETX" = "xyes"])
 AM_CONDITIONAL([BUILD_TERM],[test "x$ENABLED_TERM" = "xyes"])
 AM_CONDITIONAL([BUILD_SHELL],[test "x$ENABLED_SHELL" = "xyes"])
 AM_CONDITIONAL([BUILD_AGENT],[test "x$ENABLED_AGENT" = "xyes"])
@@ -760,6 +774,7 @@ AS_ECHO(["   * ssh client:                $ENABLED_SSHCLIENT"])
 AS_ECHO(["   * agent:                     $ENABLED_AGENT"])
 AS_ECHO(["   * TPM 2.0 support:           $ENABLED_TPM"])
 AS_ECHO(["   * TCP/IP Forwarding:         $ENABLED_FWD"])
+AS_ECHO(["   * NetX I/O:                  $ENABLED_NETX"])
 AS_ECHO(["   * X.509 Certs:               $ENABLED_CERTS"])
 AS_ECHO(["   * OpenSSH Certs:             $ENABLED_OSSH_CERTS"])
 AS_ECHO(["   * Windows cert store:        $ENABLED_WINDOWS_CERT_STORE"])
