@@ -719,7 +719,9 @@ extern "C" {
 #endif
 
 /* get local time for debug print out */
-#if defined(USE_WINDOWS_API) || defined(__MINGW32__)
+#if defined(WTIME) && defined(WLOCALTIME)
+    /* Supplied by the user, for targets whose C library has no clock. */
+#elif defined(USE_WINDOWS_API) || defined(__MINGW32__)
     #define WTIME time
     #define WLOCALTIME(c,r) (localtime_s((r),(c))==0)
 #elif defined(MICROCHIP_MPLAB_HARMONY)
@@ -1846,6 +1848,9 @@ extern "C" {
     #elif defined(__GNUC__)
         #define INLINE inline
     #elif defined(__IAR_SYSTEMS_ICC__)
+        #define INLINE inline
+    #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L) && \
+            defined(THREADX)
         #define INLINE inline
     #elif defined(THREADX)
         #define INLINE _Inline
