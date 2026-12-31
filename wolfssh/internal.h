@@ -1376,6 +1376,16 @@ typedef struct WOLFSSH_FWD_PENDING {
 
 #endif /* WOLFSSH_FWD */
 
+#ifdef WOLFSSH_NETX
+/* Context for the default NetX I/O callbacks */
+typedef struct WS_NetXCtx {
+    NX_TCP_SOCKET* socket;
+    NX_PACKET* packet;     /* received packet not yet fully read */
+    ULONG offset;          /* bytes already read from packet */
+    ULONG wait;            /* NetX wait option */
+} WS_NetXCtx;
+#endif /* WOLFSSH_NETX */
+
 /* our wolfSSH session */
 struct WOLFSSH {
     WOLFSSH_CTX* ctx;      /* owner context */
@@ -1386,6 +1396,9 @@ struct WOLFSSH {
     void* ioWriteCtx;      /* I/O Write Context handle */
     int rflags;            /* optional read  flags */
     int wflags;            /* optional write flags */
+#ifdef WOLFSSH_NETX
+    WS_NetXCtx nxCtx;
+#endif
     word32 txCount;
     word32 rxCount;
     word32 txMsgCount;     /* Packets sent under current keys */
@@ -1997,6 +2010,13 @@ WOLFSSH_LOCAL int wsEmbedRecv(WOLFSSH* ssh, void* data, word32 sz, void* ctx);
 WOLFSSH_LOCAL int wsEmbedSend(WOLFSSH* ssh, void* data, word32 sz, void* ctx);
 
 #endif /* WOLFSSH_USER_IO */
+
+#ifdef WOLFSSH_NETX
+/* default NetX I/O handlers */
+WOLFSSH_LOCAL int wsNetXRecv(WOLFSSH* ssh, void* data, word32 sz, void* ctx);
+WOLFSSH_LOCAL int wsNetXSend(WOLFSSH* ssh, void* data, word32 sz, void* ctx);
+WOLFSSH_LOCAL void wsNetXReleasePacket(WS_NetXCtx* nx);
+#endif /* WOLFSSH_NETX */
 
 enum ChannelOpenFailReasons {
     OPEN_OK = 0,

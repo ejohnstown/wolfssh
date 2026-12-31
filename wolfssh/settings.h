@@ -57,6 +57,11 @@ extern "C" {
     #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+/* Native NetX I/O replaces the BSD socket callbacks. */
+#if defined(WOLFSSH_NETX) && !defined(WOLFSSH_USER_IO)
+    #define WOLFSSH_USER_IO
+#endif
+
 #ifdef FREESCALE_MQX
     #define NO_STDIO_FILESYSTEM
 

@@ -22,7 +22,7 @@
 /*
  * The io module provides the default send and receive callbacks used
  * by the library to handle network I/O. By default they handle UNIX
- * style I/O.
+ * style I/O. With WOLFSSH_NETX they use the native NetX TCP API.
  */
 
 
@@ -467,3 +467,182 @@ int wsEmbedSend(WOLFSSH* ssh, void* data, word32 sz, void* ctx)
 
 #endif /* WOLFSSH_USER_IO */
 
+
+#ifdef WOLFSSH_NETX
+
+/* default I/O callbacks for NetX and NetX Duo, use the native TCP API */
+
+
+/* Map a failed NetX status to a callback error. wantErr is the would-block
+ * code for the direction of the call. */
+static int wsNetXError(UINT status, int wantErr)
+{
+    switch (status) {
+        case NX_NO_PACKET:          /* nothing queued, or the pool is empty */
+        case NX_WINDOW_OVERFLOW:    /* peer's receive window is full */
+        case NX_TX_QUEUE_DEPTH:     /* too many packets waiting on an ACK */
+            WLOG(WS_LOG_DEBUG, "    Would block");
+            return wantErr;
+
+        case NX_WAIT_ABORTED:
+            /* Not WS_CBIO_ERR_ISR, which is retried without returning to the
+             * application. It aborted the wait to get control back. */
+            WLOG(WS_LOG_DEBUG, "    Wait aborted");
+            return wantErr;
+
+        case NX_NOT_CONNECTED:      /* NetX does not tell a reset apart */
+            WLOG(WS_LOG_DEBUG, "    Connection closed");
+            return WS_CBIO_ERR_CONN_CLOSE;
+
+        default:
+            WLOG(WS_LOG_DEBUG, "    General error 0x%x", status);
+            return WS_CBIO_ERR_GENERAL;
+    }
+}
+
+
+void wsNetXReleasePacket(WS_NetXCtx* nx)
+{
+    if (nx->packet != NULL) {
+        nx_packet_release(nx->packet);
+        nx->packet = NULL;
+    }
+    nx->offset = 0;
+}
+
+
+/* The NetX receive callback
+ *  return : nb bytes read, or error
+ */
+int wsNetXRecv(WOLFSSH* ssh, void* data, word32 sz, void* ctx)
+{
+    WS_NetXCtx* nx = (WS_NetXCtx*)ctx;
+    ULONG total = 0;
+    ULONG copied = 0;
+    UINT status;
+
+    WOLFSSH_UNUSED(ssh);
+
+    if (nx == NULL || nx->socket == NULL) {
+        WLOG(WS_LOG_DEBUG, "NetX Receive has no socket");
+        return WS_CBIO_ERR_GENERAL;
+    }
+
+    if (nx->packet == NULL) {
+        nx->offset = 0;
+        status = nx_tcp_socket_receive(nx->socket, &nx->packet, nx->wait);
+        if (status != NX_SUCCESS) {
+            nx->packet = NULL;
+            WLOG(WS_LOG_DEBUG, "NetX Receive error");
+            return wsNetXError(status, WS_CBIO_ERR_WANT_READ);
+        }
+    }
+
+    status = nx_packet_length_get(nx->packet, &total);
+    if (status == NX_SUCCESS) {
+        status = nx_packet_data_extract_offset(nx->packet, nx->offset,
+                data, sz, &copied);
+    }
+    if (status != NX_SUCCESS) {
+        WLOG(WS_LOG_DEBUG, "NetX Receive cannot read packet");
+        wsNetXReleasePacket(nx);
+        return WS_CBIO_ERR_GENERAL;
+    }
+
+    nx->offset += copied;
+    if (nx->offset >= total)
+        wsNetXReleasePacket(nx);
+
+    /* Zero would read as a closed connection. */
+    if (copied == 0)
+        return WS_CBIO_ERR_WANT_READ;
+
+    return (int)copied;
+}
+
+
+/* The NetX send callback. Sends at most one segment a call, so a large SSH
+ * packet needs no more of the packet pool than a small one.
+ *  return : nb bytes sent, or error
+ */
+int wsNetXSend(WOLFSSH* ssh, void* data, word32 sz, void* ctx)
+{
+    WS_NetXCtx* nx = (WS_NetXCtx*)ctx;
+    NX_PACKET_POOL* pool;
+    NX_PACKET* packet = NULL;
+    ULONG mss = 0;
+    ULONG left;
+    UINT status;
+    int ret;
+
+    WOLFSSH_UNUSED(ssh);
+
+    if (nx == NULL || nx->socket == NULL) {
+        WLOG(WS_LOG_DEBUG, "NetX Send has no socket");
+        return WS_CBIO_ERR_GENERAL;
+    }
+
+    status = nx_tcp_socket_mss_get(nx->socket, &mss);
+    if (status != NX_SUCCESS) {
+        WLOG(WS_LOG_DEBUG, "NetX Send cannot get the MSS");
+        return wsNetXError(status, WS_CBIO_ERR_WANT_WRITE);
+    }
+    if (mss > 0 && sz > mss)
+        sz = (word32)mss;
+
+    pool = nx->socket->nx_tcp_socket_ip_ptr->nx_ip_default_packet_pool;
+    status = nx_packet_allocate(pool, &packet, NX_TCP_PACKET, nx->wait);
+    if (status != NX_SUCCESS) {
+        WLOG(WS_LOG_DEBUG, "NetX Send cannot allocate a packet");
+        return wsNetXError(status, WS_CBIO_ERR_WANT_WRITE);
+    }
+
+    status = nx_packet_data_append(packet, data, sz, pool, nx->wait);
+    if (status != NX_SUCCESS) {
+        WLOG(WS_LOG_DEBUG, "NetX Send cannot fill the packet");
+        nx_packet_release(packet);
+        return wsNetXError(status, WS_CBIO_ERR_WANT_WRITE);
+    }
+
+    status = nx_tcp_socket_send(nx->socket, packet, nx->wait);
+    if (status == NX_SUCCESS)
+        return (int)sz;
+
+    /* NetX owns the packet only on success. */
+    WLOG(WS_LOG_DEBUG, "NetX Send error");
+    ret = wsNetXError(status, WS_CBIO_ERR_WANT_WRITE);
+
+    /* With a peer window smaller than the data, NetX Duo sends what fits,
+     * trims it from the packet, and only then reports it would block. Those
+     * bytes are on the wire, and sending them again corrupts the stream. */
+    left = packet->nx_packet_length;
+    if (ret == WS_CBIO_ERR_WANT_WRITE && left < sz) {
+        ret = (int)(sz - left);
+        WLOG(WS_LOG_DEBUG, "NetX Send sent %d of %u", ret, sz);
+    }
+    nx_packet_release(packet);
+
+    return ret;
+}
+
+
+int wolfSSH_SetIO_NetX(WOLFSSH* ssh, NX_TCP_SOCKET* nxSocket, ULONG waitOption)
+{
+    WLOG(WS_LOG_DEBUG, "Entering wolfSSH_SetIO_NetX()");
+
+    if (ssh == NULL || nxSocket == NULL)
+        return WS_BAD_ARGUMENT;
+
+    /* Anything held came from the previous socket. */
+    if (ssh->nxCtx.socket != nxSocket)
+        wsNetXReleasePacket(&ssh->nxCtx);
+
+    ssh->nxCtx.socket = nxSocket;
+    ssh->nxCtx.wait = waitOption;
+    ssh->ioReadCtx = &ssh->nxCtx;
+    ssh->ioWriteCtx = &ssh->nxCtx;
+
+    return WS_SUCCESS;
+}
+
+#endif /* WOLFSSH_NETX */

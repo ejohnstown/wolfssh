@@ -241,6 +241,15 @@ int wolfSSH_set_fd(WOLFSSH* ssh, WS_SOCKET_T fd)
     WLOG(WS_LOG_DEBUG, "Entering wolfSSH_set_fd()");
 
     if (ssh) {
+    #ifdef WOLFSSH_NETX
+        /* The default NetX callbacks take a NetX context, not an fd. Use
+         * wolfSSH_SetIO_NetX() with those. */
+        if (ssh->ctx->ioRecvCb == wsNetXRecv ||
+                ssh->ctx->ioSendCb == wsNetXSend) {
+            WLOG(WS_LOG_ERROR, "wolfSSH_set_fd() needs user I/O callbacks");
+            return WS_BAD_ARGUMENT;
+        }
+    #endif
         ssh->rfd = fd;
         ssh->wfd = fd;
 

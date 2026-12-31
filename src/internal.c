@@ -1493,6 +1493,10 @@ WOLFSSH_CTX* CtxInit(WOLFSSH_CTX* ctx, byte side, void* heap)
     ctx->ioRecvCb = wsEmbedRecv;
     ctx->ioSendCb = wsEmbedSend;
 #endif /* WOLFSSH_USER_IO */
+#ifdef WOLFSSH_NETX
+    ctx->ioRecvCb = wsNetXRecv;
+    ctx->ioSendCb = wsNetXSend;
+#endif /* WOLFSSH_NETX */
     ctx->highwaterMark = DEFAULT_HIGHWATER_MARK;
     ctx->msgHighwaterMark = WOLFSSH_DEFAULT_MSG_HIGHWATER_MARK;
     ctx->highwaterCb = wsHighwater;
@@ -1935,8 +1939,13 @@ WOLFSSH* SshInit(WOLFSSH* ssh, WOLFSSH_CTX* ctx)
     ssh->rfd         = -1;         /* set to invalid */
     ssh->wfd         = -1;         /* set to invalid */
 #endif
+#ifdef WOLFSSH_NETX
+    ssh->ioReadCtx   = &ssh->nxCtx;
+    ssh->ioWriteCtx  = &ssh->nxCtx;
+#else
     ssh->ioReadCtx   = &ssh->rfd;  /* prevent invalid access if not correctly */
     ssh->ioWriteCtx  = &ssh->wfd;  /* set */
+#endif
     ssh->highwaterMark = ctx->highwaterMark;
     ssh->msgHighwaterMark = ctx->msgHighwaterMark;
     ssh->maxAuthAttempts = ctx->maxAuthAttempts;
@@ -2057,6 +2066,9 @@ void SshResourceFree(WOLFSSH* ssh, void* heap)
 
     WLOG(WS_LOG_DEBUG, "Entering sshResourceFree()");
 
+#ifdef WOLFSSH_NETX
+    wsNetXReleasePacket(&ssh->nxCtx);
+#endif
     ShrinkBuffer(&ssh->inputBuffer, 1);
     ShrinkBuffer(&ssh->outputBuffer, 1);
     ShrinkBuffer(&ssh->keyingHold, 1);

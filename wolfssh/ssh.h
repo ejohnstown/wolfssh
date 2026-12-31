@@ -39,6 +39,10 @@
 #include <wolfssh/port.h>
 #include <wolfssh/error.h>
 
+#ifdef WOLFSSH_NETX
+#include <nx_api.h>
+#endif
+
 #ifdef WOLFSSH_TPM
 #include <wolftpm/tpm2_wrap.h>
 #endif
@@ -657,6 +661,22 @@ WOLFSSH_API void wolfSSH_SetIOReadCtx(WOLFSSH* ssh, void* ctx);
 WOLFSSH_API void wolfSSH_SetIOWriteCtx(WOLFSSH* ssh, void* ctx);
 WOLFSSH_API void* wolfSSH_GetIOReadCtx(WOLFSSH* ssh);
 WOLFSSH_API void* wolfSSH_GetIOWriteCtx(WOLFSSH* ssh);
+#ifdef WOLFSSH_NETX
+/* The NetX counterpart of wolfSSH_set_fd(). Attaches a connected socket for
+ * the default NetX callbacks. waitOption is the NetX wait, in ticks, for each
+ * socket or packet pool call: NX_WAIT_FOREVER blocks; with NX_NO_WAIT, or
+ * when a wait times out or is aborted, calls report WS_WANT_READ or
+ * WS_WANT_WRITE. The socket stays the caller's. It must outlive its use here,
+ * and its packet pool must outlive the WOLFSSH, which can hold a received
+ * packet until wolfSSH_free().
+ *
+ * Sends use the IP instance's default packet pool, as reception does. Data
+ * waiting on an ACK holds its packets, and if it holds them all the ACK cannot
+ * be received and the connection is lost. Keep the transmit queue depth, set
+ * by nx_tcp_socket_transmit_configure(), well below the pool's size. */
+WOLFSSH_API int wolfSSH_SetIO_NetX(WOLFSSH* ssh, NX_TCP_SOCKET* nxSocket,
+        ULONG waitOption);
+#endif /* WOLFSSH_NETX */
 
 /* Global Request callbacks */
 typedef int (*WS_CallbackGlobalReq)(WOLFSSH* ssh, void* buf, word32 sz,
