@@ -16,13 +16,19 @@ concurrency:
 
 env:
   NETXDUO_REF: v6.4.3_rel
-  WOLFSSL_REF: master
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: wolfSSL ${{ matrix.wolfssl_ref }}
+    # The release shows whether a failure with master came from wolfSSL.
+    strategy:
+      fail-fast: false
+      matrix:
+        wolfssl_ref: [ master, v5.9.6-stable ]
+
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
 
     runs-on: ubuntu-24.04
@@ -84,7 +90,7 @@ jobs:
       uses: wolfSSL/actions-build-autotools-project@v1
       with:
         repository: wolfssl/wolfssl
-        ref: ${{ env.WOLFSSL_REF }}
+        ref: ${{ matrix.wolfssl_ref }}
         path: wolfssl
         configure: --enable-ssh --enable-keygen --enable-enckeys --disable-examples --disable-benchmark --disable-crypttests CPPFLAGS="-DTHREADX -DHAVE_NETX -DWOLFSSL_USER_IO ${{ env.NX_CPPFLAGS }}" LDFLAGS="${{ env.NX_LDFLAGS }}" LIBS="-lnetxduo -lthreadx"
         check: false
@@ -125,3 +131,50 @@ jobs:
       if: failure()
       working-directory: ./wolfssh/
       run: cat tests/*.log || true
+
+    # Builds the sources ide/THREADX/README.md lists, with the settings it says
+    # to start from, which define NO_FILESYSTEM. Those leave the random seed to
+    # the target, so one is supplied here. If this list changes, change the
+    # README too.
+    - name: Build with the sample settings
+      run: |
+        mkdir -p sample/inc sample/wolfssl sample/wolfssh
+        cat > sample/inc/user_settings.h <<'EOF'
+        #define CUSTOM_RAND_GENERATE_SEED sample_seed
+        int sample_seed(unsigned char* output, unsigned int sz);
+        #include "ide/THREADX/user_settings.h"
+        EOF
+        cat > sample/seed.c <<'EOF'
+        #include <sys/random.h>
+        int sample_seed(unsigned char* output, unsigned int sz);
+        int sample_seed(unsigned char* output, unsigned int sz)
+        {
+            /* Requests of up to 256 bytes are not cut short. */
+            while (sz > 0) {
+                unsigned int n = (sz < 256) ? sz : 256;
+                if (getrandom(output, n, 0) != (ssize_t)n)
+                    return -1;
+                output += n;
+                sz -= n;
+            }
+            return 0;
+        }
+        EOF
+        WS=${{ github.workspace }}
+        CF="-O2 -g -Wall -Wextra -DWOLFSSL_USER_SETTINGS -DWOLFSSH_TEST_INTERNAL"
+        CF="$CF -I$WS/sample/inc -I$WS/wolfssh -I$WS/wolfssl $NX_CPPFLAGS"
+        cd $WS/sample/wolfssl
+        ls $WS/wolfssl/wolfcrypt/src/*.c \
+          | grep -vE '/(evp|evp_pk|misc|asn_orig|asn_tsp)\.c$' \
+          | xargs -P "$(nproc)" -n 4 gcc $CF -c
+        cd $WS/sample/wolfssh
+        for f in src/ssh src/internal src/io src/log src/port src/ossh \
+                 ide/THREADX/echoserver tests/netx; do
+          echo $WS/wolfssh/$f.c
+        done | xargs -P "$(nproc)" -n 1 gcc $CF -Werror -c
+        cd $WS/sample
+        gcc $CF -o netx.test seed.c wolfssl/*.o wolfssh/*.o \
+          $NX_LDFLAGS -lnetxduo -lthreadx -lm -lpthread
+
+    - name: Test with the sample settings
+      run: LD_LIBRARY_PATH="$NX_LIBPATH" timeout 120 sample/netx.test
